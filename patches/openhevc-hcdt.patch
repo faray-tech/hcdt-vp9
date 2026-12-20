@@ -1,0 +1,979 @@
+diff --git a/gpac/modules/openhevc_dec/openHevcHcdtMeta.h b/gpac/modules/openhevc_dec/openHevcHcdtMeta.h
+new file mode 100644
+index 0000000..94b5953
+--- /dev/null
++++ b/gpac/modules/openhevc_dec/openHevcHcdtMeta.h
+@@ -0,0 +1,73 @@
++/*
++ * Compressed-domain metadata structures for OpenHEVC wrapper
++ *
++ * This file is part of openhevc.
++ *
++ * openHevc is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#ifndef OPEN_HEVC_HCDT_META_H
++#define OPEN_HEVC_HCDT_META_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct OpenHevc_HcdtBlock4x4 {
++    int16_t  mv_l0_x_q2;    /* L0 motion vector X in 1/4-pel luma units */
++    int16_t  mv_l0_y_q2;    /* L0 motion vector Y in 1/4-pel luma units */
++    int16_t  mv_l1_x_q2;    /* L1 motion vector X in 1/4-pel luma units */
++    int16_t  mv_l1_y_q2;    /* L1 motion vector Y in 1/4-pel luma units */
++    int16_t  vel_l0_x_q2;   /* POC-distance-normalized 1-POC velocity X in 1/4-pel */
++    int16_t  vel_l0_y_q2;   /* POC-distance-normalized 1-POC velocity Y in 1/4-pel */
++    uint16_t coeff_energy;  /* Decoded 4x4 spatial residual L1 energy (8-bit scale) */
++    uint8_t  is_intra;      /* 1 = Intra / PCM, 0 = Inter */
++    uint8_t  is_skip;       /* 1 = CU skip or zero luma residual */
++    uint8_t  intra_mode;    /* Mapped VP9 intra mode [0..9] (DC_PRED..TM_PRED) */
++    uint8_t  hevc_ipm;      /* Raw HEVC intra prediction mode [0..34] */
++    uint8_t  w_px;          /* Source PU width in luma pixels (4..64) */
++    uint8_t  h_px;          /* Source PU height in luma pixels (4..64) */
++    uint8_t  tu_log2;       /* Leaf luma TU log2 size (2..5 -> 4x4..32x32) */
++    uint8_t  qp_y;          /* Luma QP [0..51] */
++    int8_t   ref_idx_l0;    /* Active L0 ref index (>=0 if HAS_L0, -1 if none) */
++    int8_t   ref_idx_l1;    /* Active L1 ref index (>=0 if HAS_L1, -1 if none) */
++    int8_t   ref_dist_l0;   /* Signed POC distance (cur_poc - ref_l0_poc), [-127..127] */
++    int8_t   ref_dist_l1;   /* Signed POC distance (cur_poc - ref_l1_poc), [-127..127] */
++} OpenHevc_HcdtBlock4x4;
++
++typedef struct OpenHevc_HcdtFrameMeta {
++    int      width;
++    int      height;
++    int      bit_depth;
++    int      chroma_format_idc; /* 0=400, 1=420, 2=422, 3=444 */
++    int32_t  poc;
++    int64_t  pts;
++    uint32_t packet_bytes;
++    uint8_t  is_keyframe;     /* 1 = IDR / CRA / BLA / IRAP or I-slice */
++    uint8_t  slice_type;      /* 0 = I, 1 = P, 2 = B */
++    uint8_t  base_qp;         /* Frame slice QP [0..51] */
++    int8_t   chroma_qp_delta; /* Chroma QP offset [-12..12] */
++    int      b4_cols;         /* sb_cols * 16, where sb_cols = ceil(width / 64.0) */
++    int      b4_rows;         /* sb_rows * 16, where sb_rows = ceil(height / 64.0) */
++    int      mb16_cols;       /* sb_cols * 4 */
++    int      mb16_rows;       /* sb_rows * 4 */
++    const uint8_t *plane_y;
++    const uint8_t *plane_u;
++    const uint8_t *plane_v;
++    int      stride_y;
++    int      stride_u;
++    int      stride_v;
++    const OpenHevc_HcdtBlock4x4 *blocks_4x4; /* Valid until next decode/flush/close */
++    const uint8_t               *mb_qps;     /* Valid until next decode/flush/close */
++} OpenHevc_HcdtFrameMeta;
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* OPEN_HEVC_HCDT_META_H */
+diff --git a/gpac/modules/openhevc_dec/openHevcWrapper.c b/gpac/modules/openhevc_dec/openHevcWrapper.c
+index f8d3d41..ff6af84 100644
+--- a/gpac/modules/openhevc_dec/openHevcWrapper.c
++++ b/gpac/modules/openhevc_dec/openHevcWrapper.c
+@@ -19,12 +19,16 @@
+  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+ #include <stdio.h>
++#include <string.h>
+ #include "openHevcWrapper.h"
+ #include "libavcodec/avcodec.h"
+-#include "libavformat/avformat.h"
++#include "libavutil/log.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+ 
++int ff_hevc_extract_hcdt_meta(AVCodecContext *avctx, const AVFrame *picture,
++                              OpenHevc_HcdtFrameMeta *out_meta);
++
+ #define MAX_DECODERS 2
+ #define ACTIVE_NAL
+ typedef struct OpenHevcWrapperContext {
+@@ -50,6 +54,7 @@ OpenHevc_Handle libOpenHevcInit(int nb_pthreads, int thread_type)
+     int i;
+     OpenHevcWrapperContexts *openHevcContexts = av_mallocz(sizeof(OpenHevcWrapperContexts));
+     OpenHevcWrapperContext  *openHevcContext;
++    av_log_set_level(AV_LOG_QUIET);
+     avcodec_register_all();
+     openHevcContexts->nb_decoders   = MAX_DECODERS;
+     openHevcContexts->active_layer  = MAX_DECODERS-1;
+@@ -397,6 +402,20 @@ int libOpenHevcGetOutputCpy(OpenHevc_Handle openHevcHandle, int got_picture, Ope
+     return 1;
+ }
+ 
++int libOpenHevcGetHcdtMeta(OpenHevc_Handle openHevcHandle, OpenHevc_HcdtFrameMeta *outMeta)
++{
++    OpenHevcWrapperContexts *openHevcContexts = (OpenHevcWrapperContexts *) openHevcHandle;
++    OpenHevcWrapperContext  *openHevcContext;
++    if (!openHevcContexts || !outMeta ||
++        openHevcContexts->display_layer < 0 ||
++        openHevcContexts->display_layer >= openHevcContexts->nb_decoders)
++        return 0;
++    openHevcContext = openHevcContexts->wraper[openHevcContexts->display_layer];
++    if (!openHevcContext || !openHevcContext->c)
++        return 0;
++    return ff_hevc_extract_hcdt_meta(openHevcContext->c, openHevcContext->picture, outMeta);
++}
++
+ void libOpenHevcSetDebugMode(OpenHevc_Handle openHevcHandle, int val)
+ {
+     if (val == 1)
+diff --git a/gpac/modules/openhevc_dec/openHevcWrapper.h b/gpac/modules/openhevc_dec/openHevcWrapper.h
+index a6408c6..3d8f3aa 100644
+--- a/gpac/modules/openhevc_dec/openHevcWrapper.h
++++ b/gpac/modules/openhevc_dec/openHevcWrapper.h
+@@ -29,6 +29,23 @@ extern "C" {
+ #endif
+ 
+ #include <stdint.h>
++#include "openHevcHcdtMeta.h"
++
++#ifndef OPENHEVC_API
++#  if defined(_WIN32) || defined(__CYGWIN__)
++#    if defined(OPENHEVC_BUILDING_DLL)
++#      define OPENHEVC_API __declspec(dllexport)
++#    elif defined(OPENHEVC_STATIC)
++#      define OPENHEVC_API
++#    else
++#      define OPENHEVC_API __declspec(dllimport)
++#    endif
++#  elif defined(__GNUC__) && __GNUC__ >= 4
++#    define OPENHEVC_API __attribute__((visibility("default")))
++#  else
++#    define OPENHEVC_API
++#  endif
++#endif
+ 
+ typedef void* OpenHevc_Handle;
+ 
+@@ -76,26 +93,27 @@ typedef struct OpenHevc_Frame_cpy
+    OpenHevc_FrameInfo frameInfo;
+ } OpenHevc_Frame_cpy;
+ 
+-OpenHevc_Handle libOpenHevcInit(int nb_pthreads, int thread_type);
+-int libOpenHevcStartDecoder(OpenHevc_Handle openHevcHandle);
+-int  libOpenHevcDecode(OpenHevc_Handle openHevcHandle, const unsigned char *buff, int nal_len, int64_t pts);
+-void libOpenHevcGetPictureInfo(OpenHevc_Handle openHevcHandle, OpenHevc_FrameInfo *openHevcFrameInfo);
+-void libOpenHevcCopyExtraData(OpenHevc_Handle openHevcHandle, unsigned char *extra_data, int extra_size_alloc);
+-
+-void libOpenHevcGetPictureInfoCpy(OpenHevc_Handle openHevcHandle, OpenHevc_FrameInfo *openHevcFrameInfo);
+-int  libOpenHevcGetOutput(OpenHevc_Handle openHevcHandle, int got_picture, OpenHevc_Frame *openHevcFrame);
+-int  libOpenHevcGetOutputCpy(OpenHevc_Handle openHevcHandle, int got_picture, OpenHevc_Frame_cpy *openHevcFrame);
+-void libOpenHevcSetCheckMD5(OpenHevc_Handle openHevcHandle, int val);
+-void libOpenHevcSetDebugMode(OpenHevc_Handle openHevcHandle, int val);
+-void libOpenHevcSetTemporalLayer_id(OpenHevc_Handle openHevcHandle, int val);
+-void libOpenHevcSetNoCropping(OpenHevc_Handle openHevcHandle, int val);
+-void libOpenHevcSetActiveDecoders(OpenHevc_Handle openHevcHandle, int val);
+-void libOpenHevcSetViewLayers(OpenHevc_Handle openHevcHandle, int val);
+-void libOpenHevcClose(OpenHevc_Handle openHevcHandle);
+-void libOpenHevcFlush(OpenHevc_Handle openHevcHandle);
+-void libOpenHevcFlushSVC(OpenHevc_Handle openHevcHandle, int decoderId);
+-
+-const char *libOpenHevcVersion(OpenHevc_Handle openHevcHandle);
++OPENHEVC_API OpenHevc_Handle libOpenHevcInit(int nb_pthreads, int thread_type);
++OPENHEVC_API int libOpenHevcStartDecoder(OpenHevc_Handle openHevcHandle);
++OPENHEVC_API int  libOpenHevcDecode(OpenHevc_Handle openHevcHandle, const unsigned char *buff, int nal_len, int64_t pts);
++OPENHEVC_API void libOpenHevcGetPictureInfo(OpenHevc_Handle openHevcHandle, OpenHevc_FrameInfo *openHevcFrameInfo);
++OPENHEVC_API void libOpenHevcCopyExtraData(OpenHevc_Handle openHevcHandle, unsigned char *extra_data, int extra_size_alloc);
++
++OPENHEVC_API void libOpenHevcGetPictureInfoCpy(OpenHevc_Handle openHevcHandle, OpenHevc_FrameInfo *openHevcFrameInfo);
++OPENHEVC_API int  libOpenHevcGetOutput(OpenHevc_Handle openHevcHandle, int got_picture, OpenHevc_Frame *openHevcFrame);
++OPENHEVC_API int  libOpenHevcGetOutputCpy(OpenHevc_Handle openHevcHandle, int got_picture, OpenHevc_Frame_cpy *openHevcFrame);
++OPENHEVC_API int  libOpenHevcGetHcdtMeta(OpenHevc_Handle openHevcHandle, OpenHevc_HcdtFrameMeta *outMeta);
++OPENHEVC_API void libOpenHevcSetCheckMD5(OpenHevc_Handle openHevcHandle, int val);
++OPENHEVC_API void libOpenHevcSetDebugMode(OpenHevc_Handle openHevcHandle, int val);
++OPENHEVC_API void libOpenHevcSetTemporalLayer_id(OpenHevc_Handle openHevcHandle, int val);
++OPENHEVC_API void libOpenHevcSetNoCropping(OpenHevc_Handle openHevcHandle, int val);
++OPENHEVC_API void libOpenHevcSetActiveDecoders(OpenHevc_Handle openHevcHandle, int val);
++OPENHEVC_API void libOpenHevcSetViewLayers(OpenHevc_Handle openHevcHandle, int val);
++OPENHEVC_API void libOpenHevcClose(OpenHevc_Handle openHevcHandle);
++OPENHEVC_API void libOpenHevcFlush(OpenHevc_Handle openHevcHandle);
++OPENHEVC_API void libOpenHevcFlushSVC(OpenHevc_Handle openHevcHandle, int decoderId);
++
++OPENHEVC_API const char *libOpenHevcVersion(OpenHevc_Handle openHevcHandle);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/libavcodec/crypto.h b/libavcodec/crypto.h
+index fe7280d..54cd795 100644
+--- a/libavcodec/crypto.h
++++ b/libavcodec/crypto.h
+@@ -21,26 +21,29 @@ extern "C" {
+ #include <assert.h>
+ typedef void* Crypto_Handle;
+ static av_always_inline Crypto_Handle InitC() {
+-    assert(0);
+     return 0;
+ }
+ 
+ static av_always_inline void DecryptC(Crypto_Handle hdl, const unsigned char *in_stream,
+                             int size_bits, unsigned char  *out_stream)
+ {
+-    assert(0);
++    (void)hdl;
++    (void)in_stream;
++    (void)size_bits;
++    (void)out_stream;
+ }
+ 
+ #if AESEncryptionStreamMode
+ static av_always_inline unsigned int ff_get_key(Crypto_Handle *hdl, int nb_bits)
+ {
+-    assert(0);
++    (void)hdl;
++    (void)nb_bits;
+     return 0;
+ }
+ #endif
+ 
+ static av_always_inline void DeleteCryptoC(Crypto_Handle hdl)
+ {
+-    assert(0);
++    (void)hdl;
+ }
+ #endif
+diff --git a/libavcodec/hevc.c b/libavcodec/hevc.c
+index 461d37f..29b7238 100644
+--- a/libavcodec/hevc.c
++++ b/libavcodec/hevc.c
+@@ -79,6 +79,11 @@ static void pic_arrays_free(HEVCContext *s)
+     av_freep(&s->horizontal_bs);
+     av_freep(&s->vertical_bs);
+ 
++    av_freep(&s->hcdt_pw);
++    av_freep(&s->hcdt_ph);
++    av_freep(&s->hcdt_tu_log2);
++    av_freep(&s->hcdt_coeff_energy);
++
+     av_freep(&s->sh.entry_point_offset);
+     av_freep(&s->sh.size);
+     av_freep(&s->sh.offset);
+@@ -175,6 +180,18 @@ static int pic_arrays_init(HEVCContext *s, const HEVCSPS *sps)
+     if (!s->horizontal_bs || !s->vertical_bs)
+         goto fail;
+ 
++    {
++        int bs_count = s->bs_width * s->bs_height;
++        if (bs_count > 0) {
++            s->hcdt_pw           = av_mallocz(bs_count * sizeof(*s->hcdt_pw));
++            s->hcdt_ph           = av_mallocz(bs_count * sizeof(*s->hcdt_ph));
++            s->hcdt_tu_log2      = av_mallocz(bs_count * sizeof(*s->hcdt_tu_log2));
++            s->hcdt_coeff_energy = av_mallocz_array(bs_count, sizeof(*s->hcdt_coeff_energy));
++            if (!s->hcdt_pw || !s->hcdt_ph || !s->hcdt_tu_log2 || !s->hcdt_coeff_energy)
++                goto fail;
++        }
++    }
++
+     s->tab_mvf_pool = av_buffer_pool_init(min_pu_size * sizeof(MvField),
+                                           av_buffer_allocz);
+     s->rpl_tab_pool = av_buffer_pool_init(ctb_count * sizeof(RefPicListTab),
+@@ -1564,6 +1581,16 @@ do {
+                                  blk_idx, cbf_luma, cbf_cb, cbf_cr);
+         if (ret < 0)
+             return ret;
++        if (s->hcdt_tu_log2) {
++            int r4, r4_end = FFMIN((y0 + (1 << log2_trafo_size)) >> 2, s->bs_height);
++            int c4_start = x0 >> 2;
++            int c4_end   = FFMIN((x0 + (1 << log2_trafo_size)) >> 2, s->bs_width);
++            if (c4_end > c4_start) {
++                for (r4 = (y0 >> 2); r4 < r4_end; r4++)
++                    memset(&s->hcdt_tu_log2[r4 * s->bs_width + c4_start],
++                           log2_trafo_size, c4_end - c4_start);
++            }
++        }
+         // TODO: store cbf_luma somewhere else
+         if (cbf_luma) {
+             int i, j;
+@@ -2068,6 +2095,19 @@ static void hls_prediction_unit(HEVCContext *s, int x0, int y0,
+     for (j = 0; j < nPbH >> s->sps->log2_min_pu_size; j++)
+         for (i = 0; i < nPbW >> s->sps->log2_min_pu_size; i++)
+             tab_mvf[(y_pu + j) * min_pu_width + x_pu + i] = current_mv;
++    if (s->hcdt_pw && s->hcdt_ph) {
++        int r4, r4_end = FFMIN((y0 + nPbH) >> 2, s->bs_height);
++        int c4_start = x0 >> 2;
++        int c4_end   = FFMIN((x0 + nPbW) >> 2, s->bs_width);
++        uint8_t pw_u8 = (uint8_t)FFMIN(nPbW, 64);
++        uint8_t ph_u8 = (uint8_t)FFMIN(nPbH, 64);
++        if (c4_end > c4_start) {
++            for (r4 = (y0 >> 2); r4 < r4_end; r4++) {
++                memset(&s->hcdt_pw[r4 * s->bs_width + c4_start], pw_u8, c4_end - c4_start);
++                memset(&s->hcdt_ph[r4 * s->bs_width + c4_start], ph_u8, c4_end - c4_start);
++            }
++        }
++    }
+ 
+     if (current_mv.pred_flag & PF_L0) {
+         ref0 = refPicList[0].ref[current_mv.ref_idx[0]];
+@@ -2395,6 +2435,16 @@ static int hls_coding_unit(HEVCContext *s, int x0, int y0, int log2_cb_size)
+     if (SAMPLE_CTB(s->skip_flag, x_cb, y_cb)) {
+         hls_prediction_unit(s, x0, y0, cb_size, cb_size, log2_cb_size, 0, idx);
+         intra_prediction_unit_default_value(s, x0, y0, log2_cb_size);
++        if (s->hcdt_tu_log2) {
++            int r4, r4_end = FFMIN((y0 + cb_size) >> 2, s->bs_height);
++            int c4_start = x0 >> 2;
++            int c4_end   = FFMIN((x0 + cb_size) >> 2, s->bs_width);
++            uint8_t def_tu = (uint8_t)FFMIN(log2_cb_size, s->sps->log2_max_trafo_size);
++            if (c4_end > c4_start) {
++                for (r4 = (y0 >> 2); r4 < r4_end; r4++)
++                    memset(&s->hcdt_tu_log2[r4 * s->bs_width + c4_start], def_tu, c4_end - c4_start);
++            }
++        }
+ 
+         if (!s->sh.disable_deblocking_filter_flag)
+             ff_hevc_deblocking_boundary_strengths(s, x0, y0, log2_cb_size);
+@@ -2409,6 +2459,19 @@ static int hls_coding_unit(HEVCContext *s, int x0, int y0, int log2_cb_size)
+         }
+ 
+         if (lc->cu.pred_mode == MODE_INTRA) {
++            if (s->hcdt_pw && s->hcdt_ph) {
++                int pb_sz = (lc->cu.part_mode == PART_NxN) ? (cb_size >> 1) : cb_size;
++                uint8_t pb_u8 = (uint8_t)FFMAX(4, FFMIN(pb_sz, 64));
++                int r4, r4_end = FFMIN((y0 + cb_size) >> 2, s->bs_height);
++                int c4_start = x0 >> 2;
++                int c4_end   = FFMIN((x0 + cb_size) >> 2, s->bs_width);
++                if (c4_end > c4_start) {
++                    for (r4 = (y0 >> 2); r4 < r4_end; r4++) {
++                        memset(&s->hcdt_pw[r4 * s->bs_width + c4_start], pb_u8, c4_end - c4_start);
++                        memset(&s->hcdt_ph[r4 * s->bs_width + c4_start], pb_u8, c4_end - c4_start);
++                    }
++                }
++            }
+             if (lc->cu.part_mode == PART_2Nx2N && s->sps->pcm_enabled_flag &&
+                 log2_cb_size >= s->sps->pcm.log2_min_pcm_cb_size &&
+                 log2_cb_size <= s->sps->pcm.log2_max_pcm_cb_size) {
+@@ -2480,6 +2543,16 @@ static int hls_coding_unit(HEVCContext *s, int x0, int y0, int log2_cb_size)
+                 if (ret < 0)
+                     return ret;
+             } else {
++                if (s->hcdt_tu_log2) {
++                    int r4, r4_end = FFMIN((y0 + cb_size) >> 2, s->bs_height);
++                    int c4_start = x0 >> 2;
++                    int c4_end   = FFMIN((x0 + cb_size) >> 2, s->bs_width);
++                    uint8_t def_tu = (uint8_t)FFMIN(log2_cb_size, s->sps->log2_max_trafo_size);
++                    if (c4_end > c4_start) {
++                        for (r4 = (y0 >> 2); r4 < r4_end; r4++)
++                            memset(&s->hcdt_tu_log2[r4 * s->bs_width + c4_start], def_tu, c4_end - c4_start);
++                    }
++                }
+                 if (!s->sh.disable_deblocking_filter_flag)
+                     ff_hevc_deblocking_boundary_strengths(s, x0, y0, log2_cb_size);
+             }
+@@ -3181,6 +3254,8 @@ static int hevc_ref_frame(HEVCContext *s, HEVCFrame *dst, HEVCFrame *src)
+     if (!dst->rpl_buf)
+         goto fail;
+ 
++    dst->hcdt_meta_buf = src->hcdt_meta_buf ? av_buffer_ref(src->hcdt_meta_buf) : NULL;
++
+     dst->poc        = src->poc;
+     dst->ctb_count  = src->ctb_count;
+     dst->window     = src->window;
+@@ -3208,6 +3283,13 @@ static int hevc_frame_start(HEVCContext *s)
+     memset(s->vertical_bs,   0, s->bs_width * s->bs_height);
+     memset(s->cbf_luma,      0, s->sps->min_tb_width * s->sps->min_tb_height);
+     memset(s->tab_slice_address, -1, pic_size_in_ctb * sizeof(*s->tab_slice_address));
++    if (s->hcdt_pw && s->bs_width * s->bs_height > 0) {
++        int bs_n = s->bs_width * s->bs_height;
++        memset(s->hcdt_pw,           16, bs_n);
++        memset(s->hcdt_ph,           16, bs_n);
++        memset(s->hcdt_tu_log2,       2, bs_n);
++        memset(s->hcdt_coeff_energy,  0, bs_n * sizeof(*s->hcdt_coeff_energy));
++    }
+ #if PARALLEL_SLICE
+     memset(s->decoded_rows, 0,s->sps->ctb_height);
+ #endif
+@@ -4108,16 +4190,264 @@ static int verify_md5(HEVCContext *s, AVFrame *frame)
+     return 0;
+ }
+ 
++static uint8_t hevc_ipm_to_vp9_mode(int ipm)
++{
++    if (ipm == 0)  return 9; /* INTRA_PLANAR -> TM_PRED */
++    if (ipm == 1)  return 0; /* INTRA_DC     -> DC_PRED */
++    if (ipm <= 6)  return 7; /* ~207 deg     -> D207_PRED */
++    if (ipm <= 12) return 2; /* ~180 deg     -> H_PRED (10 = exact H) */
++    if (ipm <= 15) return 6; /* ~153 deg     -> D153_PRED */
++    if (ipm <= 20) return 4; /* ~135 deg     -> D135_PRED (18 = exact D135) */
++    if (ipm <= 23) return 5; /* ~117 deg     -> D117_PRED */
++    if (ipm <= 28) return 1; /* ~90 deg      -> V_PRED (26 = exact V) */
++    if (ipm <= 31) return 8; /* ~63 deg      -> D63_PRED */
++    return 3;                /* ~45 deg      -> D45_PRED (34 = exact D45) */
++}
++
++static int scale_mv_q2_to_1poc(int mv_q2, int dist)
++{
++    int den, num, scaled;
++    if (dist == 0 || dist == 1)
++        return mv_q2;
++    den = dist > 0 ? dist : -dist;
++    num = dist > 0 ? mv_q2 : -mv_q2;
++    scaled = num >= 0 ? ((num + (den >> 1)) / den)
++                      : -((-num + (den >> 1)) / den);
++    return av_clip(scaled, -32767, 32767);
++}
++
++static void hevc_snapshot_hcdt_frame(HEVCContext *s)
++{
++    const HEVCSPS *sps;
++    HEVCFrame *frame;
++    HEVCHcdtSnapshot *snap;
++    OpenHevc_HcdtBlock4x4 *blocks;
++    uint8_t *mb_qps;
++    int out_w, out_h, sb_cols, sb_rows, b4_cols, b4_rows, mb16_cols, mb16_rows;
++    int valid_b4_c, valid_b4_r, valid_mb_c, valid_mb_r;
++    int win_left, win_top, c_off;
++    int r4, c4, mr, mc;
++    size_t need_sz;
++
++    if (!s || !s->sps || !s->ref || !s->ref->hcdt_meta_buf || !s->ref->tab_mvf)
++        return;
++
++    sps   = s->sps;
++    frame = s->ref;
++    out_w = sps->output_width  > 0 ? sps->output_width  : sps->width;
++    out_h = sps->output_height > 0 ? sps->output_height : sps->height;
++    if (out_w <= 0 || out_h <= 0 || sps->width <= 0 || sps->height <= 0)
++        return;
++
++    sb_cols   = (out_w + 63) >> 6;
++    sb_rows   = (out_h + 63) >> 6;
++    b4_cols   = sb_cols * 16;
++    b4_rows   = sb_rows * 16;
++    mb16_cols = sb_cols * 4;
++    mb16_rows = sb_rows * 4;
++
++    need_sz = sizeof(HEVCHcdtSnapshot) +
++              (size_t)b4_cols * (size_t)b4_rows * sizeof(OpenHevc_HcdtBlock4x4) +
++              (size_t)mb16_cols * (size_t)mb16_rows * sizeof(uint8_t);
++    if ((size_t)frame->hcdt_meta_buf->size < need_sz)
++        return;
++
++    snap   = (HEVCHcdtSnapshot *)frame->hcdt_meta_buf->data;
++    blocks = (OpenHevc_HcdtBlock4x4 *)(snap + 1);
++    mb_qps = (uint8_t *)(blocks + (size_t)b4_cols * (size_t)b4_rows);
++
++    memset(&snap->meta, 0, sizeof(snap->meta));
++    snap->meta.width             = out_w;
++    snap->meta.height            = out_h;
++    snap->meta.bit_depth         = sps->bit_depth > 0 ? sps->bit_depth : 8;
++    snap->meta.chroma_format_idc = sps->chroma_format_idc;
++    snap->meta.poc               = frame->poc;
++    snap->meta.pts               = frame->frame ? frame->frame->pkt_pts : AV_NOPTS_VALUE;
++    snap->meta.packet_bytes      = (frame->frame && av_frame_get_pkt_size(frame->frame) > 0)
++                                   ? (uint32_t)av_frame_get_pkt_size(frame->frame) : 0;
++    snap->meta.is_keyframe       = (IS_IRAP(s) || s->sh.slice_type == I_SLICE) ? 1 : 0;
++    snap->meta.slice_type        = snap->meta.is_keyframe ? 0
++                                   : (s->sh.slice_type == B_SLICE ? 2 : 1);
++    snap->meta.base_qp           = (uint8_t)av_clip(s->sh.slice_qp, 0, 51);
++    c_off = s->pps ? ((s->pps->cb_qp_offset + s->sh.slice_cb_qp_offset +
++                       s->pps->cr_qp_offset + s->sh.slice_cr_qp_offset) / 2) : 0;
++    snap->meta.chroma_qp_delta   = (int8_t)av_clip(c_off, -12, 12);
++    snap->meta.b4_cols           = b4_cols;
++    snap->meta.b4_rows           = b4_rows;
++    snap->meta.mb16_cols         = mb16_cols;
++    snap->meta.mb16_rows         = mb16_rows;
++
++    win_left   = frame->window.left_offset;
++    win_top    = frame->window.top_offset;
++    valid_b4_c = av_clip((out_w + 3) >> 2, 1, b4_cols);
++    valid_b4_r = av_clip((out_h + 3) >> 2, 1, b4_rows);
++
++    for (r4 = 0; r4 < valid_b4_r; r4++) {
++        int y     = av_clip(win_top + r4 * 4, 0, sps->height - 1);
++        int y4    = y >> 2;
++        int y_pu  = y >> sps->log2_min_pu_size;
++        int y_cb  = y >> sps->log2_min_cb_size;
++        int y_tu  = y >> sps->log2_min_tb_size;
++        for (c4 = 0; c4 < valid_b4_c; c4++) {
++            int x      = av_clip(win_left + c4 * 4, 0, sps->width - 1);
++            int x4     = x >> 2;
++            int x_pu   = x >> sps->log2_min_pu_size;
++            int x_cb   = x >> sps->log2_min_cb_size;
++            int x_tu   = x >> sps->log2_min_tb_size;
++            int bs_idx = y4 * s->bs_width + x4;
++            int pu_idx = y_pu * sps->min_pu_width + x_pu;
++            int cb_idx = y_cb * sps->min_cb_width + x_cb;
++            int tu_idx = y_tu * sps->min_tb_width + x_tu;
++            OpenHevc_HcdtBlock4x4 *dst = &blocks[(size_t)r4 * (size_t)b4_cols + (size_t)c4];
++            MvField mvf = frame->tab_mvf[pu_idx];
++
++            memset(dst, 0, sizeof(*dst));
++            dst->qp_y         = s->qp_y_tab ? (uint8_t)av_clip(s->qp_y_tab[cb_idx], 0, 51) : snap->meta.base_qp;
++            dst->w_px         = (s->hcdt_pw && s->hcdt_pw[bs_idx]) ? s->hcdt_pw[bs_idx] : 16;
++            dst->h_px         = (s->hcdt_ph && s->hcdt_ph[bs_idx]) ? s->hcdt_ph[bs_idx] : 16;
++            dst->tu_log2      = (s->hcdt_tu_log2 && s->hcdt_tu_log2[bs_idx]) ? s->hcdt_tu_log2[bs_idx] : 2;
++            dst->coeff_energy = s->hcdt_coeff_energy ? s->hcdt_coeff_energy[bs_idx] : 0;
++            dst->ref_idx_l0   = -1;
++            dst->ref_idx_l1   = -1;
++
++            if (snap->meta.is_keyframe || mvf.pred_flag == PF_INTRA ||
++                (s->is_pcm && s->is_pcm[pu_idx])) {
++                uint8_t ipm     = s->tab_ipm ? (uint8_t)av_clip(s->tab_ipm[pu_idx], 0, 34) : 1;
++                dst->is_intra   = 1;
++                dst->hevc_ipm   = ipm;
++                dst->intra_mode = hevc_ipm_to_vp9_mode(ipm);
++            } else {
++                RefPicList *rpl = (frame->rpl_tab && s->pps && s->pps->ctb_addr_rs_to_ts)
++                                  ? ff_hevc_get_ref_list(s, frame, x, y) : NULL;
++                dst->is_intra = 0;
++                if (mvf.pred_flag & PF_L0) {
++                    int ref0_poc = frame->poc - 1;
++                    int dist0;
++                    if (rpl && mvf.ref_idx[0] < rpl[0].nb_refs) {
++                        ref0_poc = rpl[0].ref[mvf.ref_idx[0]]
++                                   ? rpl[0].ref[mvf.ref_idx[0]]->poc
++                                   : rpl[0].list[mvf.ref_idx[0]];
++                    }
++                    dist0 = frame->poc - ref0_poc;
++                    if (dist0 == 0)
++                        dist0 = 1;
++                    dst->ref_idx_l0   = (int8_t)mvf.ref_idx[0];
++                    dst->ref_dist_l0  = (int8_t)av_clip(dist0, -127, 127);
++                    dst->mv_l0_x_q2   = mvf.mv[0].x;
++                    dst->mv_l0_y_q2   = mvf.mv[0].y;
++                    dst->vel_l0_x_q2  = (int16_t)scale_mv_q2_to_1poc(mvf.mv[0].x, dist0);
++                    dst->vel_l0_y_q2  = (int16_t)scale_mv_q2_to_1poc(mvf.mv[0].y, dist0);
++                }
++                if (mvf.pred_flag & PF_L1) {
++                    int ref1_poc = frame->poc + 1;
++                    int dist1;
++                    if (rpl && mvf.ref_idx[1] < rpl[1].nb_refs) {
++                        ref1_poc = rpl[1].ref[mvf.ref_idx[1]]
++                                   ? rpl[1].ref[mvf.ref_idx[1]]->poc
++                                   : rpl[1].list[mvf.ref_idx[1]];
++                    }
++                    dist1 = frame->poc - ref1_poc;
++                    if (dist1 == 0)
++                        dist1 = -1;
++                    dst->ref_idx_l1  = (int8_t)mvf.ref_idx[1];
++                    dst->ref_dist_l1 = (int8_t)av_clip(dist1, -127, 127);
++                    dst->mv_l1_x_q2  = mvf.mv[1].x;
++                    dst->mv_l1_y_q2  = mvf.mv[1].y;
++                    if (!(mvf.pred_flag & PF_L0)) {
++                        dst->vel_l0_x_q2 = (int16_t)scale_mv_q2_to_1poc(mvf.mv[1].x, dist1);
++                        dst->vel_l0_y_q2 = (int16_t)scale_mv_q2_to_1poc(mvf.mv[1].y, dist1);
++                    }
++                }
++                if ((s->skip_flag && s->skip_flag[cb_idx]) ||
++                    ((!s->cbf_luma || s->cbf_luma[tu_idx] == 0) && dst->coeff_energy == 0)) {
++                    dst->is_skip = 1;
++                }
++            }
++        }
++        for (c4 = valid_b4_c; c4 < b4_cols; c4++)
++            blocks[(size_t)r4 * (size_t)b4_cols + (size_t)c4] =
++                blocks[(size_t)r4 * (size_t)b4_cols + (size_t)(valid_b4_c - 1)];
++    }
++    for (r4 = valid_b4_r; r4 < b4_rows; r4++) {
++        memcpy(&blocks[(size_t)r4 * (size_t)b4_cols],
++               &blocks[(size_t)(valid_b4_r - 1) * (size_t)b4_cols],
++               (size_t)b4_cols * sizeof(OpenHevc_HcdtBlock4x4));
++    }
++
++    valid_mb_c = av_clip((out_w + 15) >> 4, 1, mb16_cols);
++    valid_mb_r = av_clip((out_h + 15) >> 4, 1, mb16_rows);
++    for (mr = 0; mr < mb16_rows; mr++) {
++        int smr = FFMIN(mr, valid_mb_r - 1);
++        for (mc = 0; mc < mb16_cols; mc++) {
++            int smc = FFMIN(mc, valid_mb_c - 1);
++            int sum_q = 0, cnt_q = 0, dy, dx;
++            for (dy = 0; dy < 4 && (smr * 4 + dy) < valid_b4_r; dy++) {
++                for (dx = 0; dx < 4 && (smc * 4 + dx) < valid_b4_c; dx++) {
++                    sum_q += blocks[(size_t)(smr * 4 + dy) * (size_t)b4_cols + (size_t)(smc * 4 + dx)].qp_y;
++                    cnt_q++;
++                }
++            }
++            mb_qps[(size_t)mr * (size_t)mb16_cols + (size_t)mc] =
++                cnt_q > 0 ? (uint8_t)av_clip((sum_q + (cnt_q >> 1)) / cnt_q, 0, 51)
++                          : snap->meta.base_qp;
++        }
++    }
++
++    snap->valid = 1;
++}
++
++int ff_hevc_extract_hcdt_meta(AVCodecContext *avctx, const AVFrame *picture,
++                              OpenHevc_HcdtFrameMeta *out_meta)
++{
++    HEVCContext *s;
++    const HEVCHcdtSnapshot *snap;
++    const OpenHevc_HcdtBlock4x4 *blocks;
++    const uint8_t *mb_qps;
++
++    if (!avctx || !avctx->priv_data || !out_meta)
++        return 0;
++    s = (HEVCContext *)avctx->priv_data;
++    if (!s->hcdt_delivered_buf || !s->hcdt_delivered_buf->data)
++        return 0;
++
++    snap = (const HEVCHcdtSnapshot *)s->hcdt_delivered_buf->data;
++    if (!snap->valid)
++        return 0;
++
++    blocks = (const OpenHevc_HcdtBlock4x4 *)(snap + 1);
++    mb_qps = (const uint8_t *)(blocks + (size_t)snap->meta.b4_cols * (size_t)snap->meta.b4_rows);
++
++    *out_meta            = snap->meta;
++    out_meta->blocks_4x4 = blocks;
++    out_meta->mb_qps     = mb_qps;
++    if (picture) {
++        out_meta->plane_y  = picture->data[0];
++        out_meta->plane_u  = picture->data[1];
++        out_meta->plane_v  = picture->data[2];
++        out_meta->stride_y = picture->linesize[0];
++        out_meta->stride_u = picture->linesize[1];
++        out_meta->stride_v = picture->linesize[2];
++    }
++    return 1;
++}
++
+ static int hevc_decode_frame(AVCodecContext *avctx, void *data, int *got_output,
+                              AVPacket *avpkt)
+ {
+     int ret;
+     HEVCContext *s = avctx->priv_data;
+ 
++    av_buffer_unref(&s->hcdt_pending_out_buf);
++
+     if (!avpkt->size) {
+         ret = ff_hevc_output_frame(s, data, 1);
+         if (ret < 0)
+             return ret;
++        if (ret > 0) {
++            av_buffer_unref(&s->hcdt_delivered_buf);
++            s->hcdt_delivered_buf   = s->hcdt_pending_out_buf;
++            s->hcdt_pending_out_buf = NULL;
++        }
+         if (s->decoder_id) {
+             // av_log(s->avctx, AV_LOG_ERROR, "flush poc %d\n", s->poc);
+             s->max_ra = INT_MAX;
+@@ -4171,12 +4501,16 @@ static int hevc_decode_frame(AVCodecContext *avctx, void *data, int *got_output,
+ 
+     if (s->is_decoded) {
+         s->ref->frame->key_frame = IS_IRAP(s);
++        hevc_snapshot_hcdt_frame(s);
+         av_log(avctx, AV_LOG_DEBUG, "Decoded frame with POC %d.\n", s->poc);
+         s->is_decoded = 0;
+     }
+ 
+     if (s->output_frame->buf[0]) {
+         av_frame_move_ref(data, s->output_frame);
++        av_buffer_unref(&s->hcdt_delivered_buf);
++        s->hcdt_delivered_buf   = s->hcdt_pending_out_buf;
++        s->hcdt_pending_out_buf = NULL;
+         *got_output = 1;
+     }
+     av_log(s->avctx, AV_LOG_DEBUG, "frame end %d\n", s->decoder_id);
+@@ -4205,6 +4539,8 @@ static av_cold int hevc_decode_free(AVCodecContext *avctx)
+ 
+     av_frame_free(&s->tmp_frame);
+     av_frame_free(&s->output_frame);
++    av_buffer_unref(&s->hcdt_pending_out_buf);
++    av_buffer_unref(&s->hcdt_delivered_buf);
+ 
+     for (i = 0; i < FF_ARRAY_ELEMS(s->DPB); i++) {
+         ff_hevc_unref_frame(s, &s->DPB[i], ~0);
+@@ -4516,6 +4852,8 @@ static av_cold int hevc_init_thread_copy(AVCodecContext *avctx)
+ static void hevc_decode_flush(AVCodecContext *avctx)
+ {
+     HEVCContext *s = avctx->priv_data;
++    av_buffer_unref(&s->hcdt_pending_out_buf);
++    av_buffer_unref(&s->hcdt_delivered_buf);
+     ff_hevc_flush_dpb(s);
+     s->max_ra = INT_MAX;
+ }
+diff --git a/libavcodec/hevc.h b/libavcodec/hevc.h
+index ff1bb8f..176b015 100644
+--- a/libavcodec/hevc.h
++++ b/libavcodec/hevc.h
+@@ -37,6 +37,7 @@
+ #include "videodsp.h"
+ #include "hevc_defs.h"
+ #include "crypto.h"
++#include "gpac/modules/openhevc_dec/openHevcHcdtMeta.h"
+ 
+ #define COM16_C806_EMT			 0
+ #if COM16_C806_EMT
+@@ -1105,6 +1106,7 @@ typedef struct HEVCFrame {
+     AVBufferRef *tab_mvf_buf;
+     AVBufferRef *rpl_tab_buf;
+     AVBufferRef *rpl_buf;
++    AVBufferRef *hcdt_meta_buf;
+ 
+     /**
+      * A sequence counter, so that old frames are output first
+@@ -1239,6 +1241,14 @@ typedef struct HEVCContext {
+     uint8_t *cbf_luma; // cbf_luma of colocated TU
+     uint8_t *is_pcm;
+ 
++    // HCDT per-4x4 transient decode arrays (s->bs_width * s->bs_height)
++    uint8_t  *hcdt_pw;
++    uint8_t  *hcdt_ph;
++    uint8_t  *hcdt_tu_log2;
++    uint16_t *hcdt_coeff_energy;
++    AVBufferRef *hcdt_pending_out_buf;
++    AVBufferRef *hcdt_delivered_buf;
++
+     // CTB-level flags affecting loop filter operation
+     uint8_t *filter_slice_edges;
+ 
+@@ -1477,6 +1487,14 @@ void ff_hevc_hls_residual_coding(HEVCContext *s, int x0, int y0,
+ #endif
+ );
+ 
++typedef struct HEVCHcdtSnapshot {
++    OpenHevc_HcdtFrameMeta meta;
++    int valid;
++} HEVCHcdtSnapshot;
++
++int ff_hevc_extract_hcdt_meta(AVCodecContext *avctx, const AVFrame *picture,
++                              OpenHevc_HcdtFrameMeta *out_meta);
++
+ void ff_hevc_hls_mvd_coding(HEVCContext *s, int x0, int y0, int log2_cb_size);
+ 
+ 
+diff --git a/libavcodec/hevc_cabac.c b/libavcodec/hevc_cabac.c
+index 80fa98e..74e1dc3 100644
+--- a/libavcodec/hevc_cabac.c
++++ b/libavcodec/hevc_cabac.c
+@@ -1946,6 +1946,32 @@ void ff_hevc_hls_residual_coding(HEVCContext *s, int x0, int y0,
+             coeffs[i] = coeffs[i] + ((lc->tu.res_scale_val * coeffs_y[i]) >> 3);
+         }
+     }
++    if (c_idx == 0 && s->hcdt_coeff_energy) {
++        int b4_dim = trafo_size >> 2;
++        int bd_shift = s->sps->bit_depth > 8 ? (s->sps->bit_depth - 8) : 0;
++        int by, bx, dy, dx;
++        for (by = 0; by < b4_dim; by++) {
++            int gy4 = (y0 >> 2) + by;
++            if (gy4 >= s->bs_height)
++                break;
++            for (bx = 0; bx < b4_dim; bx++) {
++                int gx4 = (x0 >> 2) + bx;
++                int sum_e = 0;
++                if (gx4 >= s->bs_width)
++                    break;
++                for (dy = 0; dy < 4; dy++) {
++                    const int16_t *crow = &coeffs[(by * 4 + dy) * trafo_size + bx * 4];
++                    for (dx = 0; dx < 4; dx++) {
++                        int v = crow[dx];
++                        sum_e += (v < 0 ? -v : v) >> bd_shift;
++                    }
++                }
++                if (sum_e > 65535)
++                    sum_e = 65535;
++                s->hcdt_coeff_energy[gy4 * s->bs_width + gx4] = (uint16_t)sum_e;
++            }
++        }
++    }
+     s->hevcdsp.transform_add[log2_trafo_size-2](dst, coeffs, stride);
+ }
+ 
+diff --git a/libavcodec/hevc_refs.c b/libavcodec/hevc_refs.c
+index db2ae02..0502f2a 100644
+--- a/libavcodec/hevc_refs.c
++++ b/libavcodec/hevc_refs.c
+@@ -39,6 +39,7 @@ void ff_hevc_unref_frame(HEVCContext *s, HEVCFrame *frame, int flags) {
+         av_buffer_unref(&frame->rpl_buf);
+         av_buffer_unref(&frame->rpl_tab_buf);
+         frame->rpl_tab    = NULL;
++        av_buffer_unref(&frame->hcdt_meta_buf);
+         for(i=0; i < MAX_SLICES_IN_FRAME; i++) 
+             frame->refPicList[i] = NULL;
+         frame->collocated_ref = NULL;
+@@ -102,6 +103,21 @@ static HEVCFrame *alloc_frame(HEVCContext *s)
+         for (j = 0; j < frame->ctb_count; j++)
+             frame->rpl_tab[j] = (RefPicListTab *)frame->rpl_buf->data;
+ 
++        {
++            int out_w    = s->sps->output_width  > 0 ? s->sps->output_width  : s->sps->width;
++            int out_h    = s->sps->output_height > 0 ? s->sps->output_height : s->sps->height;
++            int sb_cols  = (out_w + 63) >> 6;
++            int sb_rows  = (out_h + 63) >> 6;
++            size_t b4_n  = (size_t)(sb_cols * 16) * (size_t)(sb_rows * 16);
++            size_t mb_n  = (size_t)(sb_cols * 4)  * (size_t)(sb_rows * 4);
++            size_t meta_sz = sizeof(HEVCHcdtSnapshot) +
++                             b4_n * sizeof(OpenHevc_HcdtBlock4x4) +
++                             mb_n * sizeof(uint8_t) + 64;
++            av_buffer_unref(&frame->hcdt_meta_buf);
++            if (meta_sz <= (size_t)INT_MAX)
++                frame->hcdt_meta_buf = av_buffer_allocz((int)meta_sz);
++        }
++
+         frame->frame->top_field_first  = s->picture_struct == AV_PICTURE_STRUCTURE_TOP_FIELD;
+         frame->frame->interlaced_frame = (s->picture_struct == AV_PICTURE_STRUCTURE_TOP_FIELD) || (s->picture_struct == AV_PICTURE_STRUCTURE_BOTTOM_FIELD);
+         return frame;
+@@ -223,6 +239,10 @@ int ff_hevc_output_frame(HEVCContext *s, AVFrame *out, int flush)
+             const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(src->format);
+             int pixel_shift = !!(desc->comp[0].depth_minus1 > 7);
+ 
++            av_buffer_unref(&s->hcdt_pending_out_buf);
++            if (frame->hcdt_meta_buf)
++                s->hcdt_pending_out_buf = av_buffer_ref(frame->hcdt_meta_buf);
++
+             ret = av_frame_ref(out, src);
+ #if FRAME_CONCEALMENT
+             /*      ADD remove frames from the DPB    */
+diff --git a/libavcodec/imgconvert.c b/libavcodec/imgconvert.c
+index 158bc73..f324b18 100644
+--- a/libavcodec/imgconvert.c
++++ b/libavcodec/imgconvert.c
+@@ -289,7 +289,7 @@ int av_picture_pad(AVPicture *dst, const AVPicture *src, int height, int width,
+ 
+ #if FF_API_DEINTERLACE
+ 
+-#if HAVE_MMX_EXTERNAL
++#if HAVE_MMX_EXTERNAL && HAVE_YASM
+ #define deinterlace_line_inplace ff_deinterlace_line_inplace_mmx
+ #define deinterlace_line         ff_deinterlace_line_mmx
+ #else
+diff --git a/libavcodec/x86/hevc_intra_pred_sse.c b/libavcodec/x86/hevc_intra_pred_sse.c
+index a9753bd..056670d 100644
+--- a/libavcodec/x86/hevc_intra_pred_sse.c
++++ b/libavcodec/x86/hevc_intra_pred_sse.c
+@@ -928,7 +928,7 @@ static av_always_inline void pred_angular_ ## W ##_ ## D ## _sse(uint8_t *_src,\
+ 
+ //PRED_ANGULAR( 4, 8)
+ 
+-static __attribute__((always_inline)) inline void pred_angular_4_8_sse(uint8_t *_src,
++static av_always_inline void pred_angular_4_8_sse(uint8_t *_src,
+                                                                        const uint8_t *_top, const uint8_t *_left, ptrdiff_t _stride, int c_idx, int mode) {
+     const int intra_pred_angle[] = {                                           
+         32, 26, 21, 17, 13,  9,  5,  2,  0, -2, -5, -9,-13,-17,-21,-26,       
+@@ -1062,7 +1062,7 @@ static __attribute__((always_inline)) inline void pred_angular_4_8_sse(uint8_t *
+ }
+ 
+ //PRED_ANGULAR( 8, 8)
+-static __attribute__((always_inline)) inline void pred_angular_8_8_sse(uint8_t *_src,
++static av_always_inline void pred_angular_8_8_sse(uint8_t *_src,
+                                                                        const uint8_t *_top, const uint8_t *_left, ptrdiff_t _stride, int c_idx, int mode) {
+     const int intra_pred_angle[] = {                                           
+         32, 26, 21, 17, 13,  9,  5,  2,  0, -2, -5, -9,-13,-17,-21,-26,       
+@@ -1112,7 +1112,7 @@ static __attribute__((always_inline)) inline void pred_angular_8_8_sse(uint8_t *
+             r2  = _mm_set1_epi16(src1[0]);
+             r0  = _mm_unpacklo_epi8(r3,_mm_setzero_si128());
+             r0  = _mm_sub_epi16(r0, r1);
+-            r0  = ((__m128i)__builtin_ia32_psrawi128 ((__v8hi)(r0), (1)));
++            r0  = _mm_srai_epi16(r0, 1);
+             r0  = _mm_add_epi16(r0, r2);
+             m0  = _mm_packus_epi16(r0, r0);
+ 
+@@ -1183,7 +1183,7 @@ static __attribute__((always_inline)) inline void pred_angular_8_8_sse(uint8_t *
+             r2  = _mm_set1_epi16(src1[0]);
+             r0  = _mm_unpacklo_epi8(r3,_mm_setzero_si128());
+             r0  = _mm_subs_epi16(r0, r1);
+-            r0  = ((__m128i)__builtin_ia32_psrawi128 ((__v8hi)(r0), (1)));
++            r0  = _mm_srai_epi16(r0, 1);
+             r0  = _mm_add_epi16(r0, r2);
+             r0  = _mm_packus_epi16(r0, r0);
+             _mm_storel_epi64((__m128i*)_src, r0);
+diff --git a/libavcodec/x86/hevc_sao_sse.c b/libavcodec/x86/hevc_sao_sse.c
+index e934e6c..8e1e4dc 100644
+--- a/libavcodec/x86/hevc_sao_sse.c
++++ b/libavcodec/x86/hevc_sao_sse.c
+@@ -335,7 +335,7 @@ static av_always_inline void ff_hevc_sao_edge_filter_ ## D ##_sse(             \
+ }
+ 
+ //SAO_EDGE_FILTER( 8)
+-static __attribute__((always_inline)) inline void ff_hevc_sao_edge_filter_8_sse(
++static av_always_inline void ff_hevc_sao_edge_filter_8_sse(
+                                                                                 uint8_t *_dst, uint8_t *_src,
+                                                                                 ptrdiff_t _stride_dst, ptrdiff_t _stride_src,
+                                                                                 struct SAOParams *sao,
+diff --git a/libavcodec/x86/hevcdsp_init.c b/libavcodec/x86/hevcdsp_init.c
+index 51c419b..c759bf3 100644
+--- a/libavcodec/x86/hevcdsp_init.c
++++ b/libavcodec/x86/hevcdsp_init.c
+@@ -438,8 +438,10 @@ void ff_hevcdsp_init_x86(HEVCDSPContext *c, const int bit_depth)
+ 
+ #if HAVE_SSE2
+                 if (EXTERNAL_SSE2(mm_flags)) {
++#if HAVE_YASM
+                     c->hevc_v_loop_filter_chroma = ff_hevc_v_loop_filter_chroma_8_sse2;
+                     c->hevc_h_loop_filter_chroma = ff_hevc_h_loop_filter_chroma_8_sse2;
++#endif
+ 
+                     // only 4X4 needs update for Rext                   c->transform_skip    = ff_hevc_transform_skip_8_sse;
+                     c->idct_4x4_luma = ff_hevc_transform_4x4_luma_8_sse4;
+@@ -467,7 +469,7 @@ void ff_hevcdsp_init_x86(HEVCDSPContext *c, const int bit_depth)
+ #endif //HAVE_SSE2
+ #if HAVE_SSSE3
+                 if (EXTERNAL_SSSE3(mm_flags)) {
+-#if ARCH_X86_64
++#if ARCH_X86_64 && HAVE_YASM
+                     c->hevc_v_loop_filter_luma = ff_hevc_v_loop_filter_luma_8_ssse3;
+                     c->hevc_h_loop_filter_luma = ff_hevc_h_loop_filter_luma_8_ssse3;
+ #endif
+@@ -530,8 +532,10 @@ void ff_hevcdsp_init_x86(HEVCDSPContext *c, const int bit_depth)
+ #endif
+ #if HAVE_SSE2
+                 if (EXTERNAL_SSE2(mm_flags)) {
++#if HAVE_YASM
+                     c->hevc_v_loop_filter_chroma = ff_hevc_v_loop_filter_chroma_10_sse2;
+                     c->hevc_h_loop_filter_chroma = ff_hevc_h_loop_filter_chroma_10_sse2;
++#endif
+ 
+ #ifdef OPTI_ASM
+                     c->transform_dc_add[1]    =  ff_hevc_idct8_dc_add_10_sse2;
+@@ -552,7 +556,7 @@ void ff_hevcdsp_init_x86(HEVCDSPContext *c, const int bit_depth)
+ #endif // HAVE_SSE2
+ #if HAVE_SSSE3
+                 if (EXTERNAL_SSSE3(mm_flags)) {
+-#if ARCH_X86_64
++#if ARCH_X86_64 && HAVE_YASM
+                     c->hevc_v_loop_filter_luma = ff_hevc_v_loop_filter_luma_10_ssse3;
+                     c->hevc_h_loop_filter_luma = ff_hevc_h_loop_filter_luma_10_ssse3;
+ #endif
+diff --git a/libavutil/x86/cpu.c b/libavutil/x86/cpu.c
+index 2b62e92..b0726ea 100644
+--- a/libavutil/x86/cpu.c
++++ b/libavutil/x86/cpu.c
+@@ -60,6 +60,26 @@
+                       "popfl      \n"           \
+                       :: "r"(x))
+ 
++#elif defined(_MSC_VER)
++#include <intrin.h>
++
++#define cpuid(index, eax, ebx, ecx, edx)                        \
++    do {                                                        \
++        int cpu_info[4] = { 0, 0, 0, 0 };                       \
++        __cpuidex(cpu_info, (index), 0);                        \
++        (eax) = cpu_info[0];                                    \
++        (ebx) = cpu_info[1];                                    \
++        (ecx) = cpu_info[2];                                    \
++        (edx) = cpu_info[3];                                    \
++    } while (0)
++
++#define xgetbv(index, eax, edx)                                 \
++    do {                                                        \
++        unsigned __int64 xcr = _xgetbv(index);                  \
++        (eax) = (int)(xcr & 0xffffffffu);                       \
++        (edx) = (int)(xcr >> 32);                               \
++    } while (0)
++
+ #endif /* HAVE_INLINE_ASM */
+ 
+ #if ARCH_X86_64
+diff --git a/libavutil/x86/emms.h b/libavutil/x86/emms.h
+index a529b6b..0cd2de5 100644
+--- a/libavutil/x86/emms.h
++++ b/libavutil/x86/emms.h
+@@ -40,7 +40,7 @@ static av_always_inline void emms_c(void)
+ #elif HAVE_MMX && HAVE_MM_EMPTY
+ #   include <mmintrin.h>
+ #   define emms_c _mm_empty
+-#elif HAVE_MMX_EXTERNAL
++#elif HAVE_MMX_EXTERNAL && HAVE_YASM
+ #   define emms_c avpriv_emms_yasm
+ #endif /* HAVE_MMX_INLINE */
+ 

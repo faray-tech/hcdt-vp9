@@ -1,0 +1,49 @@
+# IDE and local environment configs
+.vscode/
+build.local.bat
+videopaths.txt
+
+# Build outputs and caches
+build/
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+*.lib
+*.dll
+*.exp
+*.so
+*.so.*
+*.dylib
+*.a
+
+# External libraries
+dav1d-src/
+libvpx-src/
+openh264-src/
+openhevc-src/
+openHEVC-src/
+kvazaar-src/
+SVT-AV1-src/
+svt-av1-src/
+nv-codec-headers/
+
+# Test video files and input/output directories
+video-inputs/*
+!video-inputs/.gitkeep
+video-outputs/*
+!video-outputs/.gitkeep
+*.mp4
+*.yuv
+*.y4m
+*.ivf
+*.mkv
+*.webm
+*.avi
+*.mov
+*.h264
+*.h265
+*.hevc
+*.av1
+*.vp9

@@ -1,0 +1,5 @@
+# Input videos for HCDT-VP9 discovery (VIDEO1..VIDEON)
+VIDEO1=video-inputs/clip1.mp4
+VIDEO2=video-inputs/clip2.mp4
+# Optional held-out benchmark clips excluded from discovery training:
+# HOLDOUT1=video-inputs/benchmark_holdout.mp4

@@ -1,0 +1,210 @@
+diff --git a/include/dav1d/picture.h b/include/dav1d/picture.h
+index cc291a4..172a602 100644
+--- a/include/dav1d/picture.h
++++ b/include/dav1d/picture.h
+@@ -50,6 +50,21 @@ typedef struct Dav1dPictureParameters {
+     int bpc; ///< bits per pixel component (8 or 10)
+ } Dav1dPictureParameters;
+ 
++typedef struct Dav1dHcdtBlock4x4 {
++    int16_t mv0_x;       ///< L0 motion vector X in 1/8-pel units
++    int16_t mv0_y;       ///< L0 motion vector Y in 1/8-pel units
++    int16_t mv1_x;       ///< L1 motion vector X in 1/8-pel units
++    int16_t mv1_y;       ///< L1 motion vector Y in 1/8-pel units
++    uint8_t bw_px;       ///< Coding block width in luma pixels (4..128)
++    uint8_t bh_px;       ///< Coding block height in luma pixels (4..128)
++    uint8_t flags;       ///< bit0:intra, bit1:skip, bit2:has_l0, bit3:has_l1, bits4..7:intra_mode
++    uint8_t qindex;      ///< Effective AV1 qindex [0..255]
++    int8_t  ref0_dist;   ///< Signed POC distance (cur - ref0), clamped [-127, 127]
++    int8_t  ref1_dist;   ///< Signed POC distance (cur - ref1), clamped [-127, 127]
++    uint8_t tx_sz;       ///< Transform size log2-2: 0=4x4, 1=8x8, 2=16x16, 3=32x32+
++    uint8_t filter_type; ///< AV1 Filter2d enum [0..9]
++} Dav1dHcdtBlock4x4;
++
+ typedef struct Dav1dPicture {
+     Dav1dSequenceHeader *seq_hdr;
+     Dav1dFrameHeader *frame_hdr;
+@@ -102,6 +117,11 @@ typedef struct Dav1dPicture {
+     struct Dav1dRef *ref; ///< Frame data allocation origin
+ 
+     void *allocator_data; ///< pointer managed by the allocator
++
++    Dav1dHcdtBlock4x4 *hcdt_b4; ///< per-4x4 compressed-domain block metadata grid
++    int hcdt_b4_cols;           ///< width in 4x4 luma blocks
++    int hcdt_b4_rows;           ///< height in 4x4 luma blocks
++    struct Dav1dRef *hcdt_b4_ref; ///< reference-counted backing buffer for hcdt_b4
+ } Dav1dPicture;
+ 
+ typedef struct Dav1dPicAllocator {
+diff --git a/src/decode.c b/src/decode.c
+index 2b43125..3ad2e93 100644
+--- a/src/decode.c
++++ b/src/decode.c
+@@ -718,6 +718,110 @@ static void obmc_lowest_px(Dav1dTaskContext *const t,
+         }
+ }
+ 
++static inline int8_t hcdt_av1_ref_dist(const Dav1dFrameContext *const f, const int ref_slot) {
++    if (ref_slot < 0 || ref_slot >= 7 || !IS_INTER_OR_SWITCH(f->frame_hdr))
++        return 0;
++    if (f->seq_hdr->order_hint && f->seq_hdr->order_hint_n_bits > 0 &&
++        f->refp[ref_slot].p.frame_hdr != NULL)
++    {
++        const int bits = f->seq_hdr->order_hint_n_bits;
++        const int mask = (1 << bits) - 1;
++        const int half = 1 << (bits - 1);
++        int diff = ((int)f->frame_hdr->frame_offset -
++                    (int)f->refp[ref_slot].p.frame_hdr->frame_offset) & mask;
++        if (diff >= half) diff -= (1 << bits);
++        if (diff != 0)
++            return (int8_t)iclip(diff, -127, 127);
++    }
++    return (ref_slot == 4 || ref_slot == 5) ? -1 : 1;
++}
++
++static void hcdt_capture_av1_block(const Dav1dFrameContext *const f,
++                                   const Dav1dTileState *const ts,
++                                   const int bx, const int by,
++                                   const int bw4, const int bh4,
++                                   const int w4, const int h4,
++                                   const Av1Block *const b)
++{
++    Dav1dHcdtBlock4x4 *const grid = f->sr_cur.p.hcdt_b4;
++    if (!grid) return;
++    const int grid_cols = f->sr_cur.p.hcdt_b4_cols;
++    const int grid_rows = f->sr_cur.p.hcdt_b4_rows;
++    if (grid_cols <= 0 || grid_rows <= 0) return;
++
++    Dav1dHcdtBlock4x4 cell;
++    memset(&cell, 0, sizeof(cell));
++    cell.bw_px = (uint8_t)imin(bw4 * 4, 128);
++    cell.bh_px = (uint8_t)imin(bh4 * 4, 128);
++
++    int qidx = f->frame_hdr->segmentation.enabled
++               ? f->frame_hdr->segmentation.qidx[b->seg_id]
++               : f->frame_hdr->quant.yac;
++    if (f->frame_hdr->delta.q.present && ts != NULL) {
++        const int dq = f->frame_hdr->segmentation.enabled
++                       ? f->frame_hdr->segmentation.seg_data.d[b->seg_id].delta_q
++                       : 0;
++        qidx = iclip_u8(ts->last_qidx + dq);
++    }
++    cell.qindex = (uint8_t)iclip_u8(qidx);
++
++    uint8_t flags = 0;
++    if (b->skip) flags |= (1u << 1);
++    if (b->intra) {
++        flags |= 1u;
++        const uint8_t imode = (uint8_t)(b->y_mode < 16 ? b->y_mode : 0);
++        flags |= (uint8_t)(imode << 4);
++        const uint8_t tx_idx = b->tx < N_RECT_TX_SIZES ? b->tx : 0;
++        cell.tx_sz = (uint8_t)imin(dav1d_txfm_dimensions[tx_idx].min, 3);
++    } else {
++        const int is_inter_pic = IS_INTER_OR_SWITCH(f->frame_hdr);
++        const int has_l0 = is_inter_pic && b->ref[0] >= 0;
++        const int has_l1 = is_inter_pic && b->comp_type != COMP_INTER_NONE && b->ref[1] >= 0;
++        if (has_l0) {
++            flags |= (1u << 2);
++            cell.mv0_x = b->mv[0].x;
++            cell.mv0_y = b->mv[0].y;
++            cell.ref0_dist = hcdt_av1_ref_dist(f, b->ref[0]);
++        } else if (!is_inter_pic) {
++            /* IntraBC uses current frame spatial displacement */
++            cell.mv0_x = b->mv[0].x;
++            cell.mv0_y = b->mv[0].y;
++            flags |= 1u;
++        }
++        if (has_l1) {
++            flags |= (1u << 3);
++            cell.mv1_x = b->mv[1].x;
++            cell.mv1_y = b->mv[1].y;
++            cell.ref1_dist = hcdt_av1_ref_dist(f, b->ref[1]);
++        }
++        const uint8_t tx_idx = b->max_ytx < N_RECT_TX_SIZES ? b->max_ytx : 0;
++        int tx_min = imin(dav1d_txfm_dimensions[tx_idx].min, 3);
++        if (b->tx_split0 && tx_min > 0) tx_min--;
++        cell.tx_sz = (uint8_t)tx_min;
++        cell.filter_type = b->filter2d;
++    }
++    cell.flags = flags;
++
++    const int y0 = imax(0, by);
++    const int y1 = imin(grid_rows, by + h4);
++    int x0 = bx;
++    int x1 = bx + w4;
++    if (f->frame_hdr->width[0] != f->frame_hdr->width[1] && f->frame_hdr->width[0] > 0) {
++        const int w0 = f->frame_hdr->width[0];
++        const int w1 = f->frame_hdr->width[1];
++        x0 = (bx * w1) / w0;
++        x1 = ((bx + w4) * w1 + w0 - 1) / w0;
++        cell.bw_px = (uint8_t)iclip((cell.bw_px * w1 + (w0 >> 1)) / w0, 4, 128);
++    }
++    x0 = imax(0, x0);
++    x1 = imin(grid_cols, x1);
++    for (int ry = y0; ry < y1; ++ry) {
++        Dav1dHcdtBlock4x4 *const row = &grid[ry * grid_cols];
++        for (int rx = x0; rx < x1; ++rx)
++            row[rx] = cell;
++    }
++}
++
+ static int decode_b(Dav1dTaskContext *const t,
+                     const enum BlockLevel bl,
+                     const enum BlockSize bs,
+@@ -845,6 +949,7 @@ static int decode_b(Dav1dTaskContext *const t,
+                 dav1d_memset_pow2[ulog2(cbh4)](&t->l.uvmode[cby4], DC_PRED);
+             }
+         }
++        hcdt_capture_av1_block(f, ts, t->bx, t->by, bw4, bh4, w4, h4, b);
+         return 0;
+     }
+ 
+@@ -2104,6 +2209,10 @@ static int decode_b(Dav1dTaskContext *const t,
+         }
+     }
+ 
++    if (t->frame_thread.pass != 1) {
++        hcdt_capture_av1_block(f, ts, t->bx, t->by, bw4, bh4, w4, h4, b);
++    }
++
+     return 0;
+ }
+ 
+diff --git a/src/picture.c b/src/picture.c
+index 68f4569..776be4e 100644
+--- a/src/picture.c
++++ b/src/picture.c
+@@ -150,6 +150,17 @@ static int picture_alloc(Dav1dContext *const c,
+     p->frame_hdr_ref = frame_hdr_ref;
+     if (frame_hdr_ref) dav1d_ref_inc(frame_hdr_ref);
+ 
++    p->hcdt_b4_cols = (w + 3) >> 2;
++    p->hcdt_b4_rows = (h + 3) >> 2;
++    const size_t hcdt_sz = (size_t)p->hcdt_b4_cols * (size_t)p->hcdt_b4_rows * sizeof(Dav1dHcdtBlock4x4);
++    p->hcdt_b4_ref = hcdt_sz > 0 ? dav1d_ref_create(ALLOC_PIC_CTX, hcdt_sz) : NULL;
++    if (p->hcdt_b4_ref) {
++        p->hcdt_b4 = (Dav1dHcdtBlock4x4 *)p->hcdt_b4_ref->data;
++        memset(p->hcdt_b4, 0, hcdt_sz);
++    } else {
++        p->hcdt_b4 = NULL;
++    }
++
+     if (extra && extra_ptr)
+         *extra_ptr = &pic_ctx->extra_data;
+ 
+@@ -260,6 +271,7 @@ void dav1d_picture_ref(Dav1dPicture *const dst, const Dav1dPicture *const src) {
+     if (src->content_light_ref) dav1d_ref_inc(src->content_light_ref);
+     if (src->mastering_display_ref) dav1d_ref_inc(src->mastering_display_ref);
+     if (src->itut_t35_ref) dav1d_ref_inc(src->itut_t35_ref);
++    if (src->hcdt_b4_ref) dav1d_ref_inc(src->hcdt_b4_ref);
+     *dst = *src;
+ }
+ 
+@@ -309,6 +321,7 @@ void dav1d_picture_unref_internal(Dav1dPicture *const p) {
+     dav1d_ref_dec(&p->content_light_ref);
+     dav1d_ref_dec(&p->mastering_display_ref);
+     dav1d_ref_dec(&p->itut_t35_ref);
++    dav1d_ref_dec(&p->hcdt_b4_ref);
+     memset(p, 0, sizeof(*p));
+     dav1d_data_props_set_defaults(&p->m);
+ }

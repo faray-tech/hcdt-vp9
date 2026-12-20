@@ -1,0 +1,1581 @@
+diff --git a/vp8/decoder/decodeframe.c b/vp8/decoder/decodeframe.c
+index bb3b415..8fc2536 100644
+--- a/vp8/decoder/decodeframe.c
++++ b/vp8/decoder/decodeframe.c
+@@ -97,8 +97,6 @@ static void decode_macroblock(VP8D_COMP *pbi, MACROBLOCKD *xd,
+   int i;
+ #if CONFIG_ERROR_CONCEALMENT
+   int corruption_detected = 0;
+-#else
+-  (void)mb_idx;
+ #endif
+ 
+   if (xd->mode_info_context->mbmi.mb_skip_coeff) {
+@@ -143,6 +141,34 @@ static void decode_macroblock(VP8D_COMP *pbi, MACROBLOCKD *xd,
+   }
+ #endif
+ 
++  if (pbi->hcdt_luma_eobs && pbi->hcdt_mb_aux_eobs &&
++      mb_idx < pbi->hcdt_eobs_mb_cap) {
++    unsigned char *const dst_luma = pbi->hcdt_luma_eobs + (size_t)mb_idx * 16u;
++    if (xd->mode_info_context->mbmi.mb_skip_coeff) {
++      memset(dst_luma, 0, 16);
++      pbi->hcdt_mb_aux_eobs[mb_idx] = 0;
++    } else {
++      int k;
++      int max_aux = 0;
++      for (k = 0; k < 16; ++k) {
++        int e = (int)(unsigned char)xd->eobs[k];
++        if (e > 16) e = 16;
++        dst_luma[k] = (unsigned char)e;
++      }
++      for (k = 16; k < 24; ++k) {
++        int e = (int)(unsigned char)xd->eobs[k];
++        if (e > 16) e = 16;
++        if (e > max_aux) max_aux = e;
++      }
++      if (mode != B_PRED && mode != SPLITMV) {
++        int e24 = (int)(unsigned char)xd->eobs[24];
++        if (e24 > 16) e24 = 16;
++        if (e24 > max_aux) max_aux = e24;
++      }
++      pbi->hcdt_mb_aux_eobs[mb_idx] = (unsigned char)max_aux;
++    }
++  }
++
+   /* do prediction */
+   if (xd->mode_info_context->mbmi.ref_frame == INTRA_FRAME) {
+     vp8_build_intra_predictors_mbuv_s(
+@@ -448,6 +474,20 @@ static void decode_mb_rows(VP8D_COMP *pbi) {
+ 
+   YV12_BUFFER_CONFIG *yv12_fb_new = pbi->dec_fb_ref[INTRA_FRAME];
+ 
++  if (pc->mb_rows > 0 && pc->mb_cols > 0) {
++    const unsigned int need_mbs = (unsigned int)(pc->mb_rows * pc->mb_cols);
++    if (need_mbs > pbi->hcdt_eobs_mb_cap) {
++      vpx_free(pbi->hcdt_luma_eobs);
++      vpx_free(pbi->hcdt_mb_aux_eobs);
++      pbi->hcdt_luma_eobs =
++          (unsigned char *)vpx_calloc((size_t)need_mbs * 16u, sizeof(unsigned char));
++      pbi->hcdt_mb_aux_eobs =
++          (unsigned char *)vpx_calloc((size_t)need_mbs, sizeof(unsigned char));
++      pbi->hcdt_eobs_mb_cap =
++          (pbi->hcdt_luma_eobs && pbi->hcdt_mb_aux_eobs) ? need_mbs : 0u;
++    }
++  }
++
+   int recon_y_stride = yv12_fb_new->y_stride;
+   int recon_uv_stride = yv12_fb_new->uv_stride;
+ 
+diff --git a/vp8/decoder/onyxd_if.c b/vp8/decoder/onyxd_if.c
+index 88f2de0..63d5b74 100644
+--- a/vp8/decoder/onyxd_if.c
++++ b/vp8/decoder/onyxd_if.c
+@@ -59,6 +59,11 @@ static void remove_decompressor(VP8D_COMP *pbi) {
+ #if CONFIG_ERROR_CONCEALMENT
+   vp8_de_alloc_overlap_lists(pbi);
+ #endif
++  vpx_free(pbi->hcdt_luma_eobs);
++  pbi->hcdt_luma_eobs = NULL;
++  vpx_free(pbi->hcdt_mb_aux_eobs);
++  pbi->hcdt_mb_aux_eobs = NULL;
++  pbi->hcdt_eobs_mb_cap = 0;
+   vp8_remove_common(&pbi->common);
+   vpx_free(pbi);
+ }
+diff --git a/vp8/decoder/onyxd_int.h b/vp8/decoder/onyxd_int.h
+index 08a60b3..02e7b85 100644
+--- a/vp8/decoder/onyxd_int.h
++++ b/vp8/decoder/onyxd_int.h
+@@ -126,6 +126,9 @@ typedef struct VP8D_COMP {
+   // are shut down.
+   int restart_threads;
+ #endif
++  unsigned char *hcdt_luma_eobs;    /* mb_rows * mb_cols * 16: per-4x4 luma EOB [0..16] */
++  unsigned char *hcdt_mb_aux_eobs;  /* mb_rows * mb_cols: max(UV eobs[16..23], Y2 eobs[24]) */
++  unsigned int hcdt_eobs_mb_cap;
+ } VP8D_COMP;
+ 
+ void vp8cx_init_de_quantizer(VP8D_COMP *pbi);
+diff --git a/vp9/encoder/vp9_encodeframe.c b/vp9/encoder/vp9_encodeframe.c
+index 0a038a0..dffb624 100644
+--- a/vp9/encoder/vp9_encodeframe.c
++++ b/vp9/encoder/vp9_encodeframe.c
+@@ -3715,6 +3715,9 @@ static int rd_pick_partition(VP9_COMP *cpi, ThreadData *td,
+   int rate_breakout_thr = cpi->sf.partition_search_breakout_thr.rate;
+   int must_split = 0;
+   int should_encode_sb = 0;
++  int hcdt_pruned = 0;
++  int hcdt_orig_none_allowed = 0;
++  int hcdt_orig_do_split = 0;
+ 
+   // Ref frames picked in the [i_th] quarter subblock during square partition
+   // RD search. It may be used to prune ref frame selection of rect partitions.
+@@ -3793,7 +3796,196 @@ static int rd_pick_partition(VP9_COMP *cpi, ThreadData *td,
+ 
+   pc_tree->partitioning = PARTITION_NONE;
+ 
+-  if (cpi->sf.rd_ml_partition.var_pruning && !frame_is_intra_only(cm)) {
++  hcdt_orig_none_allowed = partition_none_allowed;
++  hcdt_orig_do_split = do_split;
++
++  if (cpi->hcdt_ctx && cpi->hcdt_ctx->enable_partition &&
++      !frame_is_intra_only(cm) &&
++      (bsize == BLOCK_64X64 || bsize == BLOCK_32X32 || bsize == BLOCK_16X16)) {
++    const int is_boosted =
++        (cpi->rc.is_src_frame_alt_ref || cpi->refresh_alt_ref_frame ||
++         cpi->refresh_golden_frame)
++            ? 1
++            : 0;
++    const int role =
++        (is_boosted && cpi->hcdt_ctx->has_boosted_circuits) ? 1 : 0;
++    const HcdtFrameGuidance *const hcdt_fg =
++        vp9_hcdt_get_frame_guidance(cpi->hcdt_ctx, cpi->hcdt_cur_src_idx);
++    const int sb_r = mi_row >> 3;
++    const int sb_c = mi_col >> 3;
++    if ((!is_boosted || cpi->hcdt_ctx->has_boosted_circuits) &&
++        hcdt_fg && hcdt_fg->valid && hcdt_fg->sbs != NULL &&
++        sb_r >= 0 && sb_r < hcdt_fg->sb_rows &&
++        sb_c >= 0 && sb_c < hcdt_fg->sb_cols) {
++      const int d =
++          (bsize == BLOCK_64X64) ? 0 : (bsize == BLOCK_32X32 ? 1 : 2);
++      int node_idx = 0;
++      if (bsize == BLOCK_32X32) {
++        const int q = ((mi_row & 4) >> 1) + ((mi_col & 4) >> 2);
++        node_idx = 1 + q;
++      } else if (bsize == BLOCK_16X16) {
++        const int q = ((mi_row & 4) >> 1) + ((mi_col & 4) >> 2);
++        const int sub = (mi_row & 2) + ((mi_col & 2) >> 1);
++        node_idx = 5 + q * 4 + sub;
++      }
++      {
++        const HcdtSbGuidance *const sb_ptr =
++            &hcdt_fg->sbs[sb_r * hcdt_fg->sb_cols + sb_c];
++        const float *const s = sb_ptr->part_logits[role][node_idx];
++        int raw_top1 = 0;
++        int raw_top2 = 1;
++        int k;
++        HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->total_partition_nodes);
++        if (s[1] > s[0]) {
++          raw_top1 = 1;
++          raw_top2 = 0;
++        }
++        for (k = 2; k < 4; ++k) {
++          if (s[k] > s[raw_top1]) {
++            raw_top2 = raw_top1;
++            raw_top1 = k;
++          } else if (s[k] > s[raw_top2]) {
++            raw_top2 = k;
++          }
++        }
++        {
++          const float mean_sq =
++              0.25f * (s[0] * s[0] + s[1] * s[1] + s[2] * s[2] + s[3] * s[3]);
++          const float inv_rms = 1.0f / sqrtf(mean_sq + 1e-4f);
++          const float raw_margin = (s[raw_top1] - s[raw_top2]) * inv_rms;
++          const float split_vs_none = (s[3] - s[0]) * inv_rms;
++          const int rect_allowed =
++              (partition_horz_allowed || partition_vert_allowed) && do_rect;
++          const int qp_band =
++              (cm->base_qindex <= 72)
++                  ? 0
++                  : ((cm->base_qindex <= 116)
++                         ? 1
++                         : ((cm->base_qindex <= 160) ? 2 : 3));
++          const float qp_scale = cpi->hcdt_ctx->qp_band_tau_scale[qp_band];
++          const int in_bounds = !force_horz_split && !force_vert_split;
++          const float max_dens = (d == 0) ? 0.65f : 0.75f;
++          const int is_uhd_frame = (cm->width >= 3840 || cm->height >= 2160);
++          const float hard_none_tau =
++              cpi->hcdt_ctx->part_tau_hard_none[role][d] * qp_scale;
++          const int std_none_lock =
++              (raw_margin >= hard_none_tau &&
++               sb_ptr->node_mv_var[node_idx] <=
++                   cpi->hcdt_ctx->none_max_mv_var[d] &&
++               sb_ptr->node_intra_frac[node_idx] <= 0.15f &&
++               sb_ptr->node_part_dens[node_idx] <= max_dens &&
++               (d < 2 || sb_ptr->node_res_log[node_idx] <= 1.25f));
++          const int coherent_skip_none_lock =
++              (!is_boosted && role == 0 && s[0] > s[3] &&
++               sb_ptr->node_skip_frac[node_idx] >= 0.90f &&
++               sb_ptr->node_mv_var[node_idx] <= 0.12f &&
++               sb_ptr->node_intra_frac[node_idx] == 0.0f &&
++               sb_ptr->node_part_dens[node_idx] <= 0.35f &&
++               raw_margin >= 0.68f * hard_none_tau &&
++               (is_uhd_frame
++                    ? (sb_ptr->node_res_log[node_idx] <= 1.05f)
++                    : ((sb_ptr->node_mv_mag[node_idx] <= 0.50f &&
++                        sb_ptr->node_res_log[node_idx] <= 0.80f) ||
++                       (d <= 1 && sb_ptr->node_skip_frac[node_idx] >= 0.93f &&
++                        sb_ptr->node_res_log[node_idx] <= 0.82f))));
++          if (raw_top1 == 0 && in_bounds && partition_none_allowed &&
++              !must_split && (do_split || rect_allowed) &&
++              (std_none_lock || coherent_skip_none_lock)) {
++            partition_none_allowed = 1;
++            partition_horz_allowed = 0;
++            partition_vert_allowed = 0;
++            do_split = 0;
++            do_rect = 0;
++            must_split = 0;
++            hcdt_pruned = 1;
++            HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->part_hard_locked_nodes);
++          } else if (bsize >= BLOCK_16X16 && do_split &&
++                     partition_none_allowed &&
++                     ((rect_allowed && raw_top1 == 3 &&
++                       raw_margin >=
++                           cpi->hcdt_ctx->part_tau_hard_split[role][d] *
++                               qp_scale) ||
++                      (!rect_allowed && raw_top1 != 0 &&
++                       (raw_top1 == 3 || raw_top2 != 0) &&
++                       split_vs_none >=
++                           cpi->hcdt_ctx->part_tau_hard_split[role][d] *
++                               qp_scale))) {
++            partition_none_allowed = 0;
++            partition_horz_allowed = 0;
++            partition_vert_allowed = 0;
++            do_rect = 0;
++            do_split = 1;
++            hcdt_pruned = 1;
++            HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->part_hard_locked_nodes);
++            HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->part_split_locked_nodes);
++          } else if ((rect_allowed || do_split) &&
++                     raw_margin >=
++                         cpi->hcdt_ctx->part_tau_soft_role[role][d] *
++                             qp_scale) {
++            const float none_vs_split = (s[0] - s[3]) * inv_rms;
++            const float soft_res_cap =
++                (d == 2 && !is_uhd_frame) ? 1.15f : 1.32f;
++            const int orig_none = partition_none_allowed;
++            const int orig_h = partition_horz_allowed;
++            const int orig_v = partition_vert_allowed;
++            const int orig_rect = do_rect;
++            const int orig_split = do_split;
++            const int had_h = orig_h && orig_rect;
++            const int had_v = orig_v && orig_rect;
++            if (rect_allowed) {
++              partition_none_allowed =
++                  in_bounds && (raw_top1 == 0 || raw_top2 == 0) &&
++                  partition_none_allowed;
++              partition_horz_allowed =
++                  (raw_top1 == 1 || raw_top2 == 1) && partition_horz_allowed;
++              partition_vert_allowed =
++                  (raw_top1 == 2 || raw_top2 == 2) && partition_vert_allowed;
++            }
++            if (do_split && raw_top1 == 0 && raw_top2 != 3 && in_bounds &&
++                !must_split && partition_none_allowed &&
++                (rect_allowed || (!is_boosted && role == 0)) &&
++                none_vs_split >= 0.84f * hard_none_tau &&
++                sb_ptr->node_mv_var[node_idx] <=
++                    cpi->hcdt_ctx->none_max_mv_var[d] &&
++                sb_ptr->node_intra_frac[node_idx] <= 0.10f &&
++                sb_ptr->node_part_dens[node_idx] <= max_dens &&
++                sb_ptr->node_res_log[node_idx] <= soft_res_cap) {
++              do_split = 0;
++            }
++            if (!(partition_none_allowed ||
++                  (partition_horz_allowed && do_rect) ||
++                  (partition_vert_allowed && do_rect) || do_split)) {
++              partition_none_allowed = orig_none;
++              partition_horz_allowed = orig_h;
++              partition_vert_allowed = orig_v;
++              do_rect = orig_rect;
++              do_split = orig_split;
++            } else {
++              int now_h;
++              int now_v;
++              if (!(partition_horz_allowed || partition_vert_allowed)) {
++                do_rect = 0;
++              }
++              now_h = partition_horz_allowed && do_rect;
++              now_v = partition_vert_allowed && do_rect;
++              if (partition_none_allowed != orig_none || now_h != had_h ||
++                  now_v != had_v || do_split != orig_split) {
++                hcdt_pruned = 2;
++                HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->part_soft_shortlist_nodes);
++              }
++            }
++          }
++        }
++      }
++    }
++  }
++
++  if (hcdt_pruned) {
++    vp9_zero(pc_tree->mv);
++    if (bsize > BLOCK_8X8) {
++      for (i = 0; i < 4; ++i) pc_tree->u.split[i]->mv = pc_tree->mv;
++    }
++  } else if (cpi->sf.rd_ml_partition.var_pruning && !frame_is_intra_only(cm)) {
+     const int do_rd_ml_partition_var_pruning =
+         partition_none_allowed && do_split &&
+         mi_row + num_8x8_blocks_high_lookup[bsize] <= cm->mi_rows &&
+@@ -3996,7 +4188,7 @@ static int rd_pick_partition(VP9_COMP *cpi, ThreadData *td,
+     } else {
+       // skip rectangular partition test when larger block size
+       // gives better rd cost
+-      if (cpi->sf.less_rectangular_check &&
++      if (!hcdt_pruned && cpi->sf.less_rectangular_check &&
+           (bsize > cpi->sf.use_square_only_thresh_high ||
+            best_rdc.dist < dist_breakout_thr))
+         do_rect &= !partition_none_allowed;
+@@ -4032,7 +4224,7 @@ static int rd_pick_partition(VP9_COMP *cpi, ThreadData *td,
+     const int do_ml_rect_partition_pruning =
+         !frame_is_intra_only(cm) && !force_horz_split && !force_vert_split &&
+         (partition_horz_allowed || partition_vert_allowed) && bsize > BLOCK_8X8;
+-    if (do_ml_rect_partition_pruning) {
++    if (!hcdt_pruned && do_ml_rect_partition_pruning) {
+       ml_prune_rect_partition(cpi, x, bsize, pc_tree, &partition_horz_allowed,
+                               &partition_vert_allowed, best_rdc.rdcost);
+     }
+@@ -4134,6 +4326,63 @@ static int rd_pick_partition(VP9_COMP *cpi, ThreadData *td,
+     restore_context(x, mi_row, mi_col, a, l, sa, sl, bsize);
+   }
+ 
++  if (hcdt_pruned && best_rdc.rdcost == INT64_MAX) {
++    if (hcdt_orig_none_allowed && !partition_none_allowed) {
++      vp9_rd_cost_reset(&this_rdc);
++      rd_pick_sb_modes(cpi, tile_data, x, mi_row, mi_col, &this_rdc, bsize, ctx,
++                       INT_MAX, INT64_MAX);
++      ctx->rdcost = this_rdc.rdcost;
++      if (this_rdc.rate != INT_MAX) {
++        if (bsize >= BLOCK_8X8) {
++          this_rdc.rate += cpi->partition_cost[pl][PARTITION_NONE];
++          vp9_rd_cost_update(partition_mul, x->rddiv, &this_rdc);
++        }
++        if (this_rdc.rdcost < best_rdc.rdcost) {
++          best_rdc = this_rdc;
++          should_encode_sb = 1;
++          if (bsize >= BLOCK_8X8) pc_tree->partitioning = PARTITION_NONE;
++        }
++      }
++      restore_context(x, mi_row, mi_col, a, l, sa, sl, bsize);
++    }
++    if (best_rdc.rdcost == INT64_MAX && hcdt_orig_do_split && !do_split) {
++      vp9_rd_cost_init(&sum_rdc);
++      subsize = get_subsize(bsize, PARTITION_SPLIT);
++      load_pred_mv(x, ctx);
++      for (i = 0; i < 4; ++i) {
++        const int x_idx = (i & 1) * mi_step;
++        const int y_idx = (i >> 1) * mi_step;
++        int found_best_rd = 0;
++        RD_COST best_rdc_split;
++        vp9_rd_cost_reset(&best_rdc_split);
++        if (mi_row + y_idx >= cm->mi_rows || mi_col + x_idx >= cm->mi_cols)
++          continue;
++        pc_tree->u.split[i]->index = i;
++        found_best_rd = rd_pick_partition(
++            cpi, td, tile_data, tp, mi_row + y_idx, mi_col + x_idx, subsize,
++            &this_rdc, best_rdc_split, pc_tree->u.split[i]);
++        if (found_best_rd == 0) {
++          sum_rdc.rdcost = INT64_MAX;
++          break;
++        } else {
++          sum_rdc.rate += this_rdc.rate;
++          sum_rdc.dist += this_rdc.dist;
++          vp9_rd_cost_update(partition_mul, x->rddiv, &sum_rdc);
++        }
++      }
++      if (sum_rdc.rdcost < INT64_MAX && i == 4) {
++        sum_rdc.rate += cpi->partition_cost[pl][PARTITION_SPLIT];
++        vp9_rd_cost_update(partition_mul, x->rddiv, &sum_rdc);
++        if (sum_rdc.rdcost < best_rdc.rdcost) {
++          best_rdc = sum_rdc;
++          should_encode_sb = 1;
++          pc_tree->partitioning = PARTITION_SPLIT;
++        }
++      }
++      restore_context(x, mi_row, mi_col, a, l, sa, sl, bsize);
++    }
++  }
++
+   if (bsize == BLOCK_64X64 && best_rdc.rdcost == INT64_MAX) {
+     vp9_rd_cost_reset(&this_rdc);
+     rd_pick_sb_modes(cpi, tile_data, x, mi_row, mi_col, &this_rdc, BLOCK_64X64,
+diff --git a/vp9/encoder/vp9_encoder.c b/vp9/encoder/vp9_encoder.c
+index 5a7e949..31ff7be 100644
+--- a/vp9/encoder/vp9_encoder.c
++++ b/vp9/encoder/vp9_encoder.c
+@@ -1477,6 +1477,17 @@ static void init_buffer_indices(VP9_COMP *cpi) {
+   cpi->lst_fb_idx = cpi->ref_fb_idx[LAST_FRAME - 1];
+   cpi->gld_fb_idx = cpi->ref_fb_idx[GOLDEN_FRAME - 1];
+   cpi->alt_fb_idx = cpi->ref_fb_idx[ALTREF_FRAME - 1];
++
++  cpi->hcdt_cur_src_idx = -1;
++  cpi->hcdt_cur_src_poc = -1;
++  for (ref_frame = 0; ref_frame < REF_FRAMES; ++ref_frame) {
++    cpi->hcdt_ref_src_idx[ref_frame] = -1;
++    cpi->hcdt_ref_src_poc[ref_frame] = -1;
++  }
++  for (ref_frame = 0; ref_frame < FRAME_BUFFERS; ++ref_frame) {
++    cpi->hcdt_fb_src_idx[ref_frame] = -1;
++    cpi->hcdt_fb_src_poc[ref_frame] = -1;
++  }
+ }
+ 
+ static void init_level_constraint(LevelConstraint *lc) {
+@@ -3410,6 +3421,17 @@ void vp9_update_reference_frames(VP9_COMP *cpi) {
+ #endif
+ 
+   if (is_one_pass_svc(cpi)) vp9_svc_update_ref_frame(cpi);
++
++  {
++    int r;
++    for (r = 0; r < REF_FRAMES; ++r) {
++      const int fb = cpi->common.ref_frame_map[r];
++      cpi->hcdt_ref_src_idx[r] =
++          (fb >= 0 && fb < FRAME_BUFFERS) ? cpi->hcdt_fb_src_idx[fb] : -1;
++      cpi->hcdt_ref_src_poc[r] =
++          (fb >= 0 && fb < FRAME_BUFFERS) ? cpi->hcdt_fb_src_poc[fb] : -1;
++    }
++  }
+ }
+ 
+ static void loopfilter_frame(VP9_COMP *cpi, VP9_COMMON *cm) {
+@@ -6312,6 +6334,12 @@ int vp9_get_compressed_data(VP9_COMP *cpi, unsigned int *frame_flags,
+   }
+ 
+   if (source) {
++    cpi->hcdt_cur_src_idx = source->show_idx;
++    {
++      const HcdtFrameGuidance *const fg =
++          vp9_hcdt_get_frame_guidance(cpi->hcdt_ctx, cpi->hcdt_cur_src_idx);
++      cpi->hcdt_cur_src_poc = fg ? fg->src_poc : cpi->hcdt_cur_src_idx;
++    }
+     cpi->un_scaled_source = cpi->Source =
+         force_src_buffer ? force_src_buffer : &source->img;
+ 
+@@ -6370,6 +6398,10 @@ int vp9_get_compressed_data(VP9_COMP *cpi, unsigned int *frame_flags,
+ 
+   if (cm->new_fb_idx == INVALID_IDX) return -1;
+   cm->cur_frame = &pool->frame_bufs[cm->new_fb_idx];
++  if (cm->new_fb_idx >= 0 && cm->new_fb_idx < FRAME_BUFFERS) {
++    cpi->hcdt_fb_src_idx[cm->new_fb_idx] = cpi->hcdt_cur_src_idx;
++    cpi->hcdt_fb_src_poc[cm->new_fb_idx] = cpi->hcdt_cur_src_poc;
++  }
+   // If the frame buffer for current frame is the same as previous frame, MV in
+   // the base layer shouldn't be used as it'll cause data race.
+   if (cpi->svc.spatial_layer_id > 0 && cm->cur_frame == cm->prev_frame) {
+diff --git a/vp9/encoder/vp9_encoder.h b/vp9/encoder/vp9_encoder.h
+index 9f32400..7578b32 100644
+--- a/vp9/encoder/vp9_encoder.h
++++ b/vp9/encoder/vp9_encoder.h
+@@ -44,6 +44,7 @@
+ #include "vp9/encoder/vp9_ethread.h"
+ #include "vp9/encoder/vp9_ext_ratectrl.h"
+ #include "vp9/encoder/vp9_firstpass.h"
++#include "vp9/encoder/vp9_hcdt_guidance.h"
+ #include "vp9/encoder/vp9_job_queue.h"
+ #include "vp9/encoder/vp9_lookahead.h"
+ #include "vp9/encoder/vp9_mbgraph.h"
+@@ -908,6 +909,14 @@ typedef struct VP9_COMP {
+   // Flag to disable scene detection when rtc rate control library is used.
+   int disable_scene_detection_rtc_ratectrl;
+ 
++  HcdtGuidanceContext *hcdt_ctx;
++  int hcdt_cur_src_idx;
++  int hcdt_ref_src_idx[REF_FRAMES];
++  int hcdt_fb_src_idx[FRAME_BUFFERS];
++  int hcdt_cur_src_poc;
++  int hcdt_ref_src_poc[REF_FRAMES];
++  int hcdt_fb_src_poc[FRAME_BUFFERS];
++
+ #if CONFIG_COLLECT_COMPONENT_TIMING
+   /*!
+    * component_time[] are initialized to zero while encoder starts.
+diff --git a/vp9/encoder/vp9_hcdt_guidance.h b/vp9/encoder/vp9_hcdt_guidance.h
+new file mode 100644
+index 0000000..8115a9c
+--- /dev/null
++++ b/vp9/encoder/vp9_hcdt_guidance.h
+@@ -0,0 +1,156 @@
++#ifndef VPX_VP9_ENCODER_VP9_HCDT_GUIDANCE_H_
++#define VPX_VP9_ENCODER_VP9_HCDT_GUIDANCE_H_
++
++#include <stdint.h>
++#include <stddef.h>
++
++#ifdef _MSC_VER
++#include <intrin.h>
++#define HCDT_ATOMIC_INC64(ptr) \
++  _InterlockedIncrement64((volatile long long *)(ptr))
++#define HCDT_ATOMIC_ADD64(ptr, val) \
++  _InterlockedExchangeAdd64((volatile long long *)(ptr), (long long)(val))
++#else
++#define HCDT_ATOMIC_INC64(ptr) __sync_fetch_and_add((ptr), 1)
++#define HCDT_ATOMIC_ADD64(ptr, val) __sync_fetch_and_add((ptr), (val))
++#endif
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define HCDT_RING_SLOTS 64
++#define HCDT_NUM_TREE_NODES 21
++#define HCDT_NUM_MBS_PER_SB 16
++
++enum {
++  HCDT_SB4_IS_INTRA = 1 << 0,
++  HCDT_SB4_IS_SKIP = 1 << 1,
++  HCDT_SB4_HAS_L0 = 1 << 2,
++  HCDT_SB4_HAS_L1 = 1 << 3,
++  HCDT_SB4_EXACT_EOB = 1 << 4,
++  HCDT_SB4_DC_ONLY_EOB = 1 << 5
++};
++
++typedef struct HcdtSrcBlock4x4 {
++  int16_t mv_x_q8;
++  int16_t mv_y_q8;
++  int16_t bwd_mv_x_q8;
++  int16_t bwd_mv_y_q8;
++  int8_t ref_dist_l0;
++  int8_t ref_dist_l1;
++  uint8_t flags;
++  uint8_t intra_mode_hint;
++  uint8_t luma_eob;
++  uint8_t uv_intra_hint;
++  uint8_t src_qp_y;
++  uint8_t pad;
++} HcdtSrcBlock4x4;
++
++typedef struct HcdtSbGuidance {
++  float part_logits[2][HCDT_NUM_TREE_NODES][4];
++  float node_mv_var[HCDT_NUM_TREE_NODES];
++  float node_mv_mag[HCDT_NUM_TREE_NODES];
++  float node_part_dens[HCDT_NUM_TREE_NODES];
++  float node_intra_frac[HCDT_NUM_TREE_NODES];
++  float node_skip_frac[HCDT_NUM_TREE_NODES];
++  float node_res_log[HCDT_NUM_TREE_NODES];
++  float interp_logits[2][HCDT_NUM_MBS_PER_SB][3];
++  float subpel_logit[2][HCDT_NUM_MBS_PER_SB][3];
++  float tx_logits[2][HCDT_NUM_MBS_PER_SB][4];
++  uint8_t filter_top1[2][HCDT_NUM_MBS_PER_SB];
++  uint8_t filter_top2[2][HCDT_NUM_MBS_PER_SB];
++  float filter_margin[2][HCDT_NUM_MBS_PER_SB];
++  uint8_t radius_top1[2][HCDT_NUM_MBS_PER_SB];
++  float radius_margin[2][HCDT_NUM_MBS_PER_SB];
++  uint8_t tx_top1[2][HCDT_NUM_MBS_PER_SB];
++  uint8_t tx_top2[2][HCDT_NUM_MBS_PER_SB];
++  float tx_margin[2][HCDT_NUM_MBS_PER_SB];
++  float mb_mv_var[HCDT_NUM_MBS_PER_SB];
++  float mb_mv_mag[HCDT_NUM_MBS_PER_SB];
++  float mb_wiener_res[HCDT_NUM_MBS_PER_SB];
++  float mb_high_freq[HCDT_NUM_MBS_PER_SB];
++  uint8_t mb_src_skip_cnt[HCDT_NUM_MBS_PER_SB];
++  uint8_t mb_zero_eob_cnt[HCDT_NUM_MBS_PER_SB];
++  uint8_t mb_max_luma_eob[HCDT_NUM_MBS_PER_SB];
++  uint8_t mb_aux_eob_max[HCDT_NUM_MBS_PER_SB];
++  uint8_t mb_intra_top_mode[HCDT_NUM_MBS_PER_SB];
++  uint8_t mb_uv_intra_hint[HCDT_NUM_MBS_PER_SB];
++  uint8_t mb_intra_cnt[HCDT_NUM_MBS_PER_SB];
++  uint16_t mb_src_dequant_ac[HCDT_NUM_MBS_PER_SB];
++  uint16_t mb_intra_mode_mask[HCDT_NUM_MBS_PER_SB];
++} HcdtSbGuidance;
++
++typedef struct HcdtFrameGuidance {
++  int valid;
++  int pts_idx;
++  int src_poc;
++  int width;
++  int height;
++  int sb_cols;
++  int sb_rows;
++  int b4_cols;
++  int b4_rows;
++  HcdtSbGuidance *sbs;
++  size_t sbs_cap;
++  HcdtSrcBlock4x4 *src_blocks_4x4;
++  size_t b4_cap;
++} HcdtFrameGuidance;
++
++typedef struct HcdtGuidanceContext {
++  int enable_partition;
++  int enable_mv;
++  int enable_filter;
++  int enable_tx;
++  int enable_intra;
++  int enable_skip;
++  int has_boosted_circuits;
++  int poc_per_pts;
++
++  float part_tau_hard[3];
++  float part_tau_soft[3];
++  float part_tau_hard_none[2][3];
++  float part_tau_hard_split[2][3];
++  float part_tau_soft_role[2][3];
++  float none_max_mv_var[3];
++  float qp_band_tau_scale[4];
++  float mv_radius_tau_hard;
++  float filter_tau_hard[2];
++  float filter_tau_soft;
++  float filter_tau_soft_role[2];
++  float tx_tau_hard;
++  float tx_tau_soft;
++
++  HcdtFrameGuidance ring[HCDT_RING_SLOTS];
++
++  volatile int64_t total_partition_nodes;
++  volatile int64_t part_hard_locked_nodes;
++  volatile int64_t part_split_locked_nodes;
++  volatile int64_t part_soft_shortlist_nodes;
++  volatile int64_t total_mv_searches;
++  volatile int64_t mv_local_refined;
++  volatile int64_t mv_cand_injected;
++  volatile int64_t total_filter_evals;
++  volatile int64_t filter_pruned_evals;
++  volatile int64_t total_tx_evals;
++  volatile int64_t tx_pruned_evals;
++  volatile int64_t total_intra_evals;
++  volatile int64_t intra_pruned_evals;
++  volatile int64_t total_skip_checks;
++  volatile int64_t skip_early_exits;
++} HcdtGuidanceContext;
++
++static const HcdtFrameGuidance *vp9_hcdt_get_frame_guidance(
++    const HcdtGuidanceContext *ctx, int src_idx) {
++  const HcdtFrameGuidance *fg;
++  if (!ctx || src_idx < 0) return NULL;
++  fg = &ctx->ring[src_idx & (HCDT_RING_SLOTS - 1)];
++  if (!fg->valid || fg->pts_idx != src_idx) return NULL;
++  return fg;
++}
++
++#ifdef __cplusplus
++}  // extern "C"
++#endif
++
++#endif  // VPX_VP9_ENCODER_VP9_HCDT_GUIDANCE_H_
+diff --git a/vp9/encoder/vp9_rdopt.c b/vp9/encoder/vp9_rdopt.c
+index 9ad769e..539fc6c 100644
+--- a/vp9/encoder/vp9_rdopt.c
++++ b/vp9/encoder/vp9_rdopt.c
+@@ -44,6 +44,81 @@
+ #include "vp9/encoder/vp9_rd.h"
+ #include "vp9/encoder/vp9_rdopt.h"
+ 
++static INLINE const HcdtSbGuidance *hcdt_lookup_sb_mb(
++    const HcdtFrameGuidance *fg, int mi_row, int mi_col, BLOCK_SIZE bsize,
++    int *out_idx16) {
++  const int mi_h = num_8x8_blocks_high_lookup[bsize];
++  const int mi_w = num_8x8_blocks_wide_lookup[bsize];
++  const int cr = mi_row + (mi_h >> 1);
++  const int cc = mi_col + (mi_w >> 1);
++  const int sb_r = cr >> 3;
++  const int sb_c = cc >> 3;
++  if (!fg || !fg->valid || fg->sbs == NULL || sb_r < 0 ||
++      sb_r >= fg->sb_rows || sb_c < 0 || sb_c >= fg->sb_cols) {
++    return NULL;
++  }
++  {
++    const int q = ((cr & 4) >> 1) + ((cc & 4) >> 2);
++    const int sub = (cr & 2) + ((cc & 2) >> 1);
++    *out_idx16 = q * 4 + sub;
++  }
++  return &fg->sbs[sb_r * fg->sb_cols + sb_c];
++}
++
++static INLINE uint16_t hcdt_intra_neighbor_mask(int mode) {
++  switch (mode) {
++    case V_PRED: return (1u << V_PRED) | (1u << D117_PRED) | (1u << D63_PRED);
++    case H_PRED: return (1u << H_PRED) | (1u << D207_PRED) | (1u << D153_PRED);
++    case D45_PRED: return (1u << D45_PRED) | (1u << D63_PRED) | (1u << D207_PRED);
++    case D135_PRED: return (1u << D135_PRED) | (1u << D153_PRED) | (1u << D117_PRED);
++    case D117_PRED: return (1u << D117_PRED) | (1u << D135_PRED) | (1u << V_PRED);
++    case D153_PRED: return (1u << D153_PRED) | (1u << H_PRED) | (1u << D135_PRED);
++    case D207_PRED: return (1u << D207_PRED) | (1u << H_PRED) | (1u << D45_PRED);
++    case D63_PRED: return (1u << D63_PRED) | (1u << V_PRED) | (1u << D45_PRED);
++    case DC_PRED: return (1u << DC_PRED) | (1u << V_PRED) | (1u << H_PRED);
++    case TM_PRED: return (1u << TM_PRED) | (1u << V_PRED) | (1u << H_PRED);
++    default: return 0x03FFu;
++  }
++}
++
++static INLINE int hcdt_region_all_src_zero(const HcdtFrameGuidance *fg,
++                                           int mi_row, int mi_col,
++                                           BLOCK_SIZE bsize, int dst_deq) {
++  const int mi_h = num_8x8_blocks_high_lookup[bsize];
++  const int mi_w = num_8x8_blocks_wide_lookup[bsize];
++  const int step_r = (mi_h >= 2) ? 2 : 1;
++  const int step_c = (mi_w >= 2) ? 2 : 1;
++  int r, c;
++  if (!fg || !fg->valid || fg->sbs == NULL) return 0;
++  for (r = 0; r < mi_h; r += step_r) {
++    const int cr = mi_row + r;
++    const int sb_r = cr >> 3;
++    if (sb_r < 0 || sb_r >= fg->sb_rows) return 0;
++    for (c = 0; c < mi_w; c += step_c) {
++      const int cc = mi_col + c;
++      const int sb_c = cc >> 3;
++      if (sb_c < 0 || sb_c >= fg->sb_cols) return 0;
++      {
++        const HcdtSbGuidance *const sb = &fg->sbs[sb_r * fg->sb_cols + sb_c];
++        const int q = ((cr & 4) >> 1) + ((cc & 4) >> 2);
++        const int sub = (cr & 2) + ((cc & 2) >> 1);
++        const int idx16 = q * 4 + sub;
++        const int src_deq = (int)sb->mb_src_dequant_ac[idx16];
++        const int not_upward = (src_deq == 0) || (dst_deq * 10 >= src_deq * 7);
++        const int src_zero =
++            ((int)sb->mb_max_luma_eob[idx16] == 0 &&
++             (int)sb->mb_aux_eob_max[idx16] == 0) ||
++            ((int)sb->mb_src_skip_cnt[idx16] == 16 &&
++             sb->mb_wiener_res[idx16] <= 0.55f);
++        if (!not_upward || !src_zero || sb->mb_mv_var[idx16] > 0.50f) {
++          return 0;
++        }
++      }
++    }
++  }
++  return 1;
++}
++
+ #define LAST_FRAME_MODE_MASK \
+   ((1 << GOLDEN_FRAME) | (1 << ALTREF_FRAME) | (1 << INTRA_FRAME))
+ #define GOLDEN_FRAME_MODE_MASK \
+@@ -954,6 +1029,84 @@ static void choose_tx_size_from_rd(VP9_COMP *cpi, MACROBLOCK *x, int *rate,
+     end_tx = chosen_tx_size;
+   }
+ 
++  if (cpi->hcdt_ctx && (cpi->hcdt_ctx->enable_tx || cpi->hcdt_ctx->enable_skip) &&
++      cm->tx_mode == TX_MODE_SELECT && start_tx > end_tx &&
++      is_inter_block(mi)) {
++    const int is_boosted = cpi->rc.is_src_frame_alt_ref ||
++                           cpi->refresh_alt_ref_frame ||
++                           cpi->refresh_golden_frame;
++    if (!is_boosted || cpi->hcdt_ctx->has_boosted_circuits) {
++      const int role =
++          (is_boosted && cpi->hcdt_ctx->has_boosted_circuits) ? 1 : 0;
++      const HcdtFrameGuidance *const hcdt_fg =
++          vp9_hcdt_get_frame_guidance(cpi->hcdt_ctx, cpi->hcdt_cur_src_idx);
++      const int mi_r = (-xd->mb_to_top_edge) >> 6;
++      const int mi_c = (-xd->mb_to_left_edge) >> 6;
++      int idx16 = 0;
++      const HcdtSbGuidance *const sb =
++          hcdt_lookup_sb_mb(hcdt_fg, mi_r, mi_c, bs, &idx16);
++      if (sb) {
++        const int orig_count = start_tx - end_tx + 1;
++        const int orig_end_tx = end_tx;
++        const float tm = sb->tx_margin[role][idx16];
++        const float hf = sb->mb_high_freq[idx16];
++        const float mv_var = sb->mb_mv_var[idx16];
++        const float w_res = sb->mb_wiener_res[idx16];
++        const int skip_cnt = (int)sb->mb_src_skip_cnt[idx16];
++        const int max_eob = (int)sb->mb_max_luma_eob[idx16];
++        const int src_deq = (int)sb->mb_src_dequant_ac[idx16];
++        const int dst_deq = (int)xd->plane[0].dequant[1];
++        const int not_upward_qp =
++            (src_deq == 0) || (dst_deq * 10 >= src_deq * 7);
++        const int pred_tx =
++            VPXMIN((int)sb->tx_top1[role][idx16], (int)max_tx_size);
++        HCDT_ATOMIC_ADD64(&cpi->hcdt_ctx->total_tx_evals, orig_count);
++        /* Keep start_tx at max_tx_size so TX_32X32/TX_16X16 are never blocked
++           by prior bias; only raise end_tx to prune small transforms on
++           smooth/low-residual or DC-only source inter blocks. */
++        if (cpi->hcdt_ctx->enable_skip && bs <= BLOCK_16X16 && max_eob <= 1 &&
++            not_upward_qp && w_res <= 0.85f && mv_var <= 2.5f) {
++          end_tx = start_tx;
++        } else if (cpi->hcdt_ctx->enable_tx &&
++                   ((skip_cnt >= 15 && w_res <= 0.58f && hf <= 0.20f &&
++                     mv_var <= 1.0f) ||
++                    (!is_boosted && w_res <= 0.52f && hf <= 0.18f &&
++                     mv_var <= 1.5f))) {
++          end_tx = start_tx;
++        } else if (cpi->hcdt_ctx->enable_tx) {
++          if (start_tx == TX_32X32 && end_tx < TX_16X16 && hf <= 0.30f &&
++              mv_var <= 5.0f &&
++              (w_res <= 0.90f || skip_cnt >= 11 ||
++               (!is_boosted && tm >= cpi->hcdt_ctx->tx_tau_soft &&
++                pred_tx >= TX_16X16))) {
++            end_tx = VPXMAX(end_tx, TX_16X16);
++          }
++          if (start_tx >= TX_16X16 && end_tx == TX_4X4 && hf <= 0.32f &&
++              mv_var <= 6.0f &&
++              (w_res <= 0.95f || skip_cnt >= 10 ||
++               tm >= cpi->hcdt_ctx->tx_tau_soft)) {
++            end_tx = VPXMAX(end_tx, TX_8X8);
++          } else if (!is_boosted && start_tx == TX_8X8 && end_tx == TX_4X4 &&
++                     hf <= 0.25f && mv_var <= 3.0f &&
++                     (w_res <= 0.80f || skip_cnt >= 12)) {
++            end_tx = TX_8X8;
++          }
++          if (!is_boosted && tm >= cpi->hcdt_ctx->tx_tau_hard) {
++            const int cap_tx = (hf <= 0.24f && w_res <= 0.75f)
++                                   ? start_tx
++                                   : VPXMAX(end_tx, start_tx - 1);
++            end_tx = VPXMAX(end_tx, VPXMIN(cap_tx, pred_tx));
++          }
++        }
++        if (end_tx > orig_end_tx) {
++          HCDT_ATOMIC_ADD64(&cpi->hcdt_ctx->tx_pruned_evals,
++                            end_tx - orig_end_tx);
++        }
++      }
++    }
++  }
++  best_tx = (TX_SIZE)start_tx;
++
+   for (n = start_tx; n >= end_tx; n--) {
+     const int r_tx_size = cpi->tx_size_cost[max_tx_size - 1][tx_size_ctx][n];
+     if (recon) {
+@@ -1198,19 +1351,73 @@ static int64_t rd_pick_intra4x4block(VP9_COMP *cpi, MACROBLOCK *x, int row,
+   }
+ #endif  // CONFIG_VP9_HIGHBITDEPTH
+ 
+-  for (mode = DC_PRED; mode <= TM_PRED; ++mode) {
+-    int64_t this_rd;
+-    int ratey = 0;
+-    int64_t distortion = 0;
+-    int rate = bmode_costs[mode];
++  {
++    uint16_t hcdt_intra_mask = 0x03FFu;
++    PREDICTION_MODE mode_order[10];
++    int m_idx = 0;
++    PREDICTION_MODE top_hint = DC_PRED;
++    if (cpi->hcdt_ctx && cpi->hcdt_ctx->enable_intra) {
++      const HcdtFrameGuidance *const hcdt_fg =
++          vp9_hcdt_get_frame_guidance(cpi->hcdt_ctx, cpi->hcdt_cur_src_idx);
++      if (hcdt_fg && hcdt_fg->valid && hcdt_fg->src_blocks_4x4 != NULL) {
++        const int b4_base_r = ((-xd->mb_to_top_edge) >> 5) + row;
++        const int b4_base_c = ((-xd->mb_to_left_edge) >> 5) + col;
++        uint16_t local_mask = 0;
++        int intra_b_cnt = 0;
++        const int total_b = num_4x4_blocks_high * num_4x4_blocks_wide;
++        for (idy = 0; idy < num_4x4_blocks_high; ++idy) {
++          for (idx = 0; idx < num_4x4_blocks_wide; ++idx) {
++            const int br = b4_base_r + idy;
++            const int bc = b4_base_c + idx;
++            if (br >= 0 && br < hcdt_fg->b4_rows &&
++                bc >= 0 && bc < hcdt_fg->b4_cols) {
++              const HcdtSrcBlock4x4 *const b4 =
++                  &hcdt_fg->src_blocks_4x4[br * hcdt_fg->b4_cols + bc];
++              if ((b4->flags & HCDT_SB4_IS_INTRA) &&
++                  b4->intra_mode_hint <= TM_PRED) {
++                if (intra_b_cnt == 0) {
++                  top_hint = (PREDICTION_MODE)b4->intra_mode_hint;
++                }
++                ++intra_b_cnt;
++                local_mask |= hcdt_intra_neighbor_mask((int)b4->intra_mode_hint);
++              }
++            }
++          }
++        }
++        if (intra_b_cnt > 0 && intra_b_cnt == total_b) {
++          hcdt_intra_mask =
++              (uint16_t)(local_mask | (1u << DC_PRED) | (1u << TM_PRED));
++        }
++      }
++    }
++    mode_order[m_idx++] = DC_PRED;
++    if (top_hint != DC_PRED) mode_order[m_idx++] = top_hint;
++    for (mode = V_PRED; mode <= TM_PRED; ++mode) {
++      if (mode != top_hint) mode_order[m_idx++] = mode;
++    }
++    for (m_idx = 0; m_idx < 10; ++m_idx) {
++      int64_t this_rd;
++      int ratey = 0;
++      int64_t distortion = 0;
++      int rate;
++      mode = mode_order[m_idx];
++      rate = bmode_costs[mode];
++
++      if (!(cpi->sf.intra_y_mode_mask[TX_4X4] & (1 << mode))) continue;
+ 
+-    if (!(cpi->sf.intra_y_mode_mask[TX_4X4] & (1 << mode))) continue;
++      if (cpi->hcdt_ctx && cpi->hcdt_ctx->enable_intra) {
++        HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->total_intra_evals);
++        if (!(hcdt_intra_mask & (1u << mode))) {
++          HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->intra_pruned_evals);
++          continue;
++        }
++      }
+ 
+-    // Only do the oblique modes if the best so far is
+-    // one of the neighboring directional modes
+-    if (cpi->sf.mode_search_skip_flags & FLAG_SKIP_INTRA_DIRMISMATCH) {
+-      if (conditional_skipintra(mode, *best_mode)) continue;
+-    }
++      // Only do the oblique modes if the best so far is
++      // one of the neighboring directional modes
++      if (cpi->sf.mode_search_skip_flags & FLAG_SKIP_INTRA_DIRMISMATCH) {
++        if (conditional_skipintra(mode, *best_mode)) continue;
++      }
+ 
+     memcpy(tempa, ta, num_4x4_blocks_wide * sizeof(ta[0]));
+     memcpy(templ, tl, num_4x4_blocks_high * sizeof(tl[0]));
+@@ -1285,6 +1492,7 @@ static int64_t rd_pick_intra4x4block(VP9_COMP *cpi, MACROBLOCK *x, int row,
+                num_4x4_blocks_wide * 4);
+     }
+   next: {}
++    }
+   }
+ 
+   if (best_rd >= rd_thresh || x->skip_encode) return best_rd;
+@@ -1380,32 +1588,111 @@ static int64_t rd_pick_intra_sby_mode(VP9_COMP *cpi, MACROBLOCK *x, int *rate,
+ 
+   memset(x->skip_txfm, SKIP_TXFM_NONE, sizeof(x->skip_txfm));
+   /* Y Search for intra prediction mode */
+-  for (mode = DC_PRED; mode <= TM_PRED; mode++) {
+-    if (cpi->sf.use_nonrd_pick_mode) {
+-      // These speed features are turned on in hybrid non-RD and RD mode
+-      // for key frame coding in the context of real-time setting.
+-      if (conditional_skipintra(mode, mode_selected)) continue;
+-      if (*skippable) break;
++  {
++    uint16_t hcdt_y_mask = 0x03FFu;
++    PREDICTION_MODE top_hint = DC_PRED;
++    PREDICTION_MODE y_order[10];
++    int y_idx = 0;
++    int m_i;
++    if (cpi->hcdt_ctx && cpi->hcdt_ctx->enable_intra) {
++      const HcdtFrameGuidance *const hcdt_fg =
++          vp9_hcdt_get_frame_guidance(cpi->hcdt_ctx, cpi->hcdt_cur_src_idx);
++      if (hcdt_fg && hcdt_fg->valid && hcdt_fg->sbs != NULL) {
++        const int mi_r = (-xd->mb_to_top_edge) >> 6;
++        const int mi_c = (-xd->mb_to_left_edge) >> 6;
++        const int mi_h = num_8x8_blocks_high_lookup[bsize];
++        const int mi_w = num_8x8_blocks_wide_lookup[bsize];
++        const int step_r = (mi_h >= 2) ? 2 : 1;
++        const int step_c = (mi_w >= 2) ? 2 : 1;
++        uint16_t union_mask = 0;
++        int all_high_intra = 1;
++        int any_mb = 0;
++        int center_idx16 = 0;
++        const HcdtSbGuidance *const center_sb =
++            hcdt_lookup_sb_mb(hcdt_fg, mi_r, mi_c, bsize, &center_idx16);
++        int rr, cc;
++        for (rr = 0; rr < mi_h; rr += step_r) {
++          const int cr = mi_r + rr;
++          const int sb_r = cr >> 3;
++          if (sb_r < 0 || sb_r >= hcdt_fg->sb_rows) {
++            all_high_intra = 0;
++            continue;
++          }
++          for (cc = 0; cc < mi_w; cc += step_c) {
++            const int cc_abs = mi_c + cc;
++            const int sb_c = cc_abs >> 3;
++            if (sb_c < 0 || sb_c >= hcdt_fg->sb_cols) {
++              all_high_intra = 0;
++              continue;
++            }
++            {
++              const HcdtSbGuidance *const sb =
++                  &hcdt_fg->sbs[sb_r * hcdt_fg->sb_cols + sb_c];
++              const int q = ((cr & 4) >> 1) + ((cc_abs & 4) >> 2);
++              const int sub = (cr & 2) + ((cc_abs & 2) >> 1);
++              const int idx16 = q * 4 + sub;
++              any_mb = 1;
++              if (sb->mb_intra_cnt[idx16] < 12) all_high_intra = 0;
++              union_mask |= sb->mb_intra_mode_mask[idx16];
++            }
++          }
++        }
++        if (center_sb && center_sb->mb_intra_cnt[center_idx16] >= 8 &&
++            center_sb->mb_intra_top_mode[center_idx16] <= TM_PRED) {
++          top_hint =
++              (PREDICTION_MODE)center_sb->mb_intra_top_mode[center_idx16];
++        }
++        if (any_mb && all_high_intra && union_mask != 0) {
++          if (bsize >= BLOCK_32X32) {
++            union_mask |=
++                (1u << DC_PRED) | (1u << V_PRED) | (1u << H_PRED) | (1u << TM_PRED);
++          } else {
++            union_mask |= (1u << DC_PRED) | (1u << TM_PRED);
++          }
++          hcdt_y_mask = union_mask;
++        }
++      }
++    }
++    y_order[y_idx++] = DC_PRED;
++    if (top_hint != DC_PRED) y_order[y_idx++] = top_hint;
++    for (m_i = V_PRED; m_i <= TM_PRED; ++m_i) {
++      if ((PREDICTION_MODE)m_i != top_hint) y_order[y_idx++] = (PREDICTION_MODE)m_i;
+     }
++    for (y_idx = 0; y_idx < 10; ++y_idx) {
++      mode = y_order[y_idx];
++      if (cpi->hcdt_ctx && cpi->hcdt_ctx->enable_intra) {
++        HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->total_intra_evals);
++        if (!(hcdt_y_mask & (1u << mode))) {
++          HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->intra_pruned_evals);
++          continue;
++        }
++      }
++      if (cpi->sf.use_nonrd_pick_mode) {
++        // These speed features are turned on in hybrid non-RD and RD mode
++        // for key frame coding in the context of real-time setting.
++        if (conditional_skipintra(mode, mode_selected)) continue;
++        if (*skippable) break;
++      }
+ 
+-    mic->mode = mode;
++      mic->mode = mode;
+ 
+-    super_block_yrd(cpi, x, &this_rate_tokenonly, &this_distortion, &s, NULL,
+-                    bsize, best_rd, /*recon=*/NULL);
++      super_block_yrd(cpi, x, &this_rate_tokenonly, &this_distortion, &s, NULL,
++                      bsize, best_rd, /*recon=*/NULL);
+ 
+-    if (this_rate_tokenonly == INT_MAX) continue;
++      if (this_rate_tokenonly == INT_MAX) continue;
+ 
+-    this_rate = this_rate_tokenonly + bmode_costs[mode];
+-    this_rd = RDCOST(x->rdmult, x->rddiv, this_rate, this_distortion);
++      this_rate = this_rate_tokenonly + bmode_costs[mode];
++      this_rd = RDCOST(x->rdmult, x->rddiv, this_rate, this_distortion);
+ 
+-    if (this_rd < best_rd) {
+-      mode_selected = mode;
+-      best_rd = this_rd;
+-      best_tx = mic->tx_size;
+-      *rate = this_rate;
+-      *rate_tokenonly = this_rate_tokenonly;
+-      *distortion = this_distortion;
+-      *skippable = s;
++      if (this_rd < best_rd) {
++        mode_selected = mode;
++        best_rd = this_rd;
++        best_tx = mic->tx_size;
++        *rate = this_rate;
++        *rate_tokenonly = this_rate_tokenonly;
++        *distortion = this_distortion;
++        *skippable = s;
++      }
+     }
+   }
+ 
+@@ -1478,32 +1765,79 @@ static int64_t rd_pick_intra_sbuv_mode(VP9_COMP *cpi, MACROBLOCK *x,
+   int64_t this_distortion, this_sse;
+ 
+   memset(x->skip_txfm, SKIP_TXFM_NONE, sizeof(x->skip_txfm));
+-  for (mode = DC_PRED; mode <= TM_PRED; ++mode) {
+-    if (!(cpi->sf.intra_uv_mode_mask[max_tx_size] & (1 << mode))) continue;
++  {
++    uint16_t hcdt_uv_mask = 0x03FFu;
++    PREDICTION_MODE uv_hint = DC_PRED;
++    PREDICTION_MODE uv_order[10];
++    int uv_idx = 0;
++    int m_i;
++    if (cpi->hcdt_ctx && cpi->hcdt_ctx->enable_intra) {
++      const HcdtFrameGuidance *const hcdt_fg =
++          vp9_hcdt_get_frame_guidance(cpi->hcdt_ctx, cpi->hcdt_cur_src_idx);
++      const int mi_r = (-xd->mb_to_top_edge) >> 6;
++      const int mi_c = (-xd->mb_to_left_edge) >> 6;
++      int idx16 = 0;
++      const HcdtSbGuidance *const sb =
++          hcdt_lookup_sb_mb(hcdt_fg, mi_r, mi_c, bsize, &idx16);
++      if (sb && sb->mb_uv_intra_hint[idx16] <= TM_PRED) {
++        const int src_deq = (int)sb->mb_src_dequant_ac[idx16];
++        const int dst_deq = (int)xd->plane[1].dequant[1];
++        const int not_upward_qp =
++            (src_deq == 0) || (dst_deq * 10 >= src_deq * 7);
++        uv_hint = (PREDICTION_MODE)sb->mb_uv_intra_hint[idx16];
++        if (bsize <= BLOCK_16X16 && sb->mb_intra_cnt[idx16] == 16) {
++          if (sb->mb_aux_eob_max[idx16] == 0 && not_upward_qp) {
++            hcdt_uv_mask = (uint16_t)((1u << DC_PRED) | (1u << uv_hint));
++          } else {
++            hcdt_uv_mask = (uint16_t)((1u << DC_PRED) | (1u << V_PRED) |
++                                      (1u << H_PRED) | (1u << TM_PRED) |
++                                      (1u << uv_hint));
++          }
++        }
++      }
++    }
++    uv_order[uv_idx++] = DC_PRED;
++    if (uv_hint != DC_PRED) uv_order[uv_idx++] = uv_hint;
++    for (m_i = V_PRED; m_i <= TM_PRED; ++m_i) {
++      if ((PREDICTION_MODE)m_i != uv_hint) {
++        uv_order[uv_idx++] = (PREDICTION_MODE)m_i;
++      }
++    }
++    for (uv_idx = 0; uv_idx < 10; ++uv_idx) {
++      mode = uv_order[uv_idx];
++      if (!(cpi->sf.intra_uv_mode_mask[max_tx_size] & (1 << mode))) continue;
++      if (cpi->hcdt_ctx && cpi->hcdt_ctx->enable_intra) {
++        HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->total_intra_evals);
++        if (!(hcdt_uv_mask & (1u << mode))) {
++          HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->intra_pruned_evals);
++          continue;
++        }
++      }
+ #if CONFIG_BETTER_HW_COMPATIBILITY && CONFIG_VP9_HIGHBITDEPTH
+-    if ((xd->cur_buf->flags & YV12_FLAG_HIGHBITDEPTH) &&
+-        (xd->above_mi == NULL || xd->left_mi == NULL) && need_top_left[mode])
+-      continue;
++      if ((xd->cur_buf->flags & YV12_FLAG_HIGHBITDEPTH) &&
++          (xd->above_mi == NULL || xd->left_mi == NULL) && need_top_left[mode])
++        continue;
+ #endif  // CONFIG_BETTER_HW_COMPATIBILITY && CONFIG_VP9_HIGHBITDEPTH
+ 
+-    xd->mi[0]->uv_mode = mode;
++      xd->mi[0]->uv_mode = mode;
+ 
+-    if (!super_block_uvrd(cpi, x, &this_rate_tokenonly, &this_distortion, &s,
+-                          &this_sse, bsize, best_rd))
+-      continue;
+-    this_rate =
+-        this_rate_tokenonly +
+-        cpi->intra_uv_mode_cost[cpi->common.frame_type][xd->mi[0]->mode][mode];
+-    this_rd = RDCOST(x->rdmult, x->rddiv, this_rate, this_distortion);
++      if (!super_block_uvrd(cpi, x, &this_rate_tokenonly, &this_distortion, &s,
++                            &this_sse, bsize, best_rd))
++        continue;
++      this_rate =
++          this_rate_tokenonly +
++          cpi->intra_uv_mode_cost[cpi->common.frame_type][xd->mi[0]->mode][mode];
++      this_rd = RDCOST(x->rdmult, x->rddiv, this_rate, this_distortion);
+ 
+-    if (this_rd < best_rd) {
+-      mode_selected = mode;
+-      best_rd = this_rd;
+-      *rate = this_rate;
+-      *rate_tokenonly = this_rate_tokenonly;
+-      *distortion = this_distortion;
+-      *skippable = s;
+-      if (!x->select_tx_size) swap_block_ptr(x, ctx, 2, 0, 1, MAX_MB_PLANE);
++      if (this_rd < best_rd) {
++        mode_selected = mode;
++        best_rd = this_rd;
++        *rate = this_rate;
++        *rate_tokenonly = this_rate_tokenonly;
++        *distortion = this_distortion;
++        *skippable = s;
++        if (!x->select_tx_size) swap_block_ptr(x, ctx, 2, 0, 1, MAX_MB_PLANE);
++      }
+     }
+   }
+ 
+@@ -2581,6 +2915,7 @@ static void single_motion_search(VP9_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
+   MV pred_mv[3];
+ 
+   int bestsme = INT_MAX;
++  int hcdt_mv_high_conf = 0;
+ #if CONFIG_NON_GREEDY_MV
+   int gf_group_idx = cpi->twopass.gf_group.index;
+   int gf_rf_idx = ref_frame_to_gf_rf_idx(ref);
+@@ -2665,6 +3000,187 @@ static void single_motion_search(VP9_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
+   mvp_full.col >>= 3;
+   mvp_full.row >>= 3;
+ 
++#if !CONFIG_NON_GREEDY_MV
++  if (cpi->hcdt_ctx && cpi->hcdt_ctx->enable_mv &&
++      cpi->hcdt_cur_src_idx >= 0) {
++    const int is_boosted = cpi->rc.is_src_frame_alt_ref ||
++                           cpi->refresh_alt_ref_frame ||
++                           cpi->refresh_golden_frame;
++    if (!is_boosted || cpi->hcdt_ctx->has_boosted_circuits) {
++      const int role =
++          (is_boosted && cpi->hcdt_ctx->has_boosted_circuits) ? 1 : 0;
++      const HcdtFrameGuidance *const hcdt_fg =
++          vp9_hcdt_get_frame_guidance(cpi->hcdt_ctx, cpi->hcdt_cur_src_idx);
++      const int ref_map_idx = get_ref_frame_map_idx(cpi, ref);
++      const int ref_src_idx =
++          (ref_map_idx >= 0 && ref_map_idx < REF_FRAMES)
++              ? cpi->hcdt_ref_src_idx[ref_map_idx]
++              : -1;
++      const int ref_src_poc =
++          (ref_map_idx >= 0 && ref_map_idx < REF_FRAMES)
++              ? cpi->hcdt_ref_src_poc[ref_map_idx]
++              : -1;
++      HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->total_mv_searches);
++      if (hcdt_fg && hcdt_fg->valid && hcdt_fg->src_blocks_4x4 != NULL &&
++          ref_src_idx >= 0 && ref_src_idx != cpi->hcdt_cur_src_idx) {
++        const int dt_idx = cpi->hcdt_cur_src_idx - ref_src_idx;
++        const int poc_scale = (cpi->hcdt_ctx->poc_per_pts > 0)
++                                  ? cpi->hcdt_ctx->poc_per_pts
++                                  : 1;
++        int dt_vp9_poc = dt_idx * poc_scale;
++        if (cpi->hcdt_cur_src_poc >= 0 && ref_src_poc >= 0) {
++          const int raw_dt_poc = cpi->hcdt_cur_src_poc - ref_src_poc;
++          if ((dt_idx > 0 && raw_dt_poc > 0) ||
++              (dt_idx < 0 && raw_dt_poc < 0)) {
++            dt_vp9_poc = raw_dt_poc;
++          }
++        }
++        if (dt_vp9_poc != 0) {
++          const int b4_r0 = VPXMAX(0, mi_row * 2);
++          const int b4_c0 = VPXMAX(0, mi_col * 2);
++          const int b4_r1 = VPXMIN(
++              hcdt_fg->b4_rows, b4_r0 + num_4x4_blocks_high_lookup[bsize]);
++          const int b4_c1 = VPXMIN(
++              hcdt_fg->b4_cols, b4_c0 + num_4x4_blocks_wide_lookup[bsize]);
++          double sum_row = 0.0;
++          double sum_col = 0.0;
++          int cnt = 0;
++          int rr, cc;
++          const int b_step =
++              (bsize >= BLOCK_32X32) ? 4 : ((bsize >= BLOCK_16X16) ? 2 : 1);
++          for (rr = b4_r0; rr < b4_r1; rr += b_step) {
++            for (cc = b4_c0; cc < b4_c1; cc += b_step) {
++              const HcdtSrcBlock4x4 *const b4 =
++                  &hcdt_fg->src_blocks_4x4[rr * hcdt_fg->b4_cols + cc];
++              const int have_l0 =
++                  (b4->flags & HCDT_SB4_HAS_L0) && (b4->ref_dist_l0 != 0);
++              const int have_l1 =
++                  (b4->flags & HCDT_SB4_HAS_L1) && (b4->ref_dist_l1 != 0);
++              int use_l1 = 0;
++              if (!have_l0 && !have_l1) continue;
++              if (have_l0 && have_l1) {
++                const int l0_match =
++                    ((dt_vp9_poc > 0 && b4->ref_dist_l0 > 0) ||
++                     (dt_vp9_poc < 0 && b4->ref_dist_l0 < 0));
++                const int l1_match =
++                    ((dt_vp9_poc > 0 && b4->ref_dist_l1 > 0) ||
++                     (dt_vp9_poc < 0 && b4->ref_dist_l1 < 0));
++                if (l1_match && !l0_match) use_l1 = 1;
++              } else if (have_l1) {
++                use_l1 = 1;
++              }
++              {
++                const double mvx =
++                    use_l1 ? (double)b4->bwd_mv_x_q8 : (double)b4->mv_x_q8;
++                const double mvy =
++                    use_l1 ? (double)b4->bwd_mv_y_q8 : (double)b4->mv_y_q8;
++                const int dt_src =
++                    use_l1 ? (int)b4->ref_dist_l1 : (int)b4->ref_dist_l0;
++                double scale = (double)dt_vp9_poc / (double)dt_src;
++                if (scale > 8.0) scale = 8.0;
++                if (scale < -8.0) scale = -8.0;
++                sum_row += mvy * scale;
++                sum_col += mvx * scale;
++                ++cnt;
++              }
++            }
++          }
++          if (cnt > 0) {
++            const int cand_q3_row = (int)lrint(sum_row / (double)cnt);
++            const int cand_q3_col = (int)lrint(sum_col / (double)cnt);
++            MV cand_full;
++            MV mvp_clamped;
++            MV ref_mv_full;
++            unsigned int mvp_sad = UINT_MAX;
++            unsigned int cand_sad = UINT_MAX;
++            int cand_injected = 0;
++            int diff_r = 0;
++            int diff_c = 0;
++            int idx16 = 0;
++            const HcdtSbGuidance *const sb =
++                hcdt_lookup_sb_mb(hcdt_fg, mi_row, mi_col, bsize, &idx16);
++
++            cand_full.row = (int16_t)(cand_q3_row >> 3);
++            cand_full.col = (int16_t)(cand_q3_col >> 3);
++            clamp_mv(&cand_full, x->mv_limits.col_min, x->mv_limits.col_max,
++                     x->mv_limits.row_min, x->mv_limits.row_max);
++
++            mvp_clamped = mvp_full;
++            clamp_mv(&mvp_clamped, x->mv_limits.col_min, x->mv_limits.col_max,
++                     x->mv_limits.row_min, x->mv_limits.row_max);
++
++            diff_r = abs((int)cand_full.row - (int)mvp_clamped.row);
++            diff_c = abs((int)cand_full.col - (int)mvp_clamped.col);
++
++            if (diff_r > 1 || diff_c > 1) {
++              const uint8_t *const src_buf = x->plane[0].src.buf;
++              const int src_stride = x->plane[0].src.stride;
++              const uint8_t *const pre_buf = xd->plane[0].pre[0].buf;
++              const int pre_stride = xd->plane[0].pre[0].stride;
++
++              ref_mv_full.row = ref_mv.row >> 3;
++              ref_mv_full.col = ref_mv.col >> 3;
++
++              mvp_sad = cpi->fn_ptr[bsize].sdf(
++                  src_buf, src_stride,
++                  pre_buf + mvp_clamped.row * pre_stride + mvp_clamped.col,
++                  pre_stride);
++              mvp_sad += mvsad_err_cost(x, &mvp_clamped, &ref_mv_full, sadpb);
++
++              cand_sad = cpi->fn_ptr[bsize].sdf(
++                  src_buf, src_stride,
++                  pre_buf + cand_full.row * pre_stride + cand_full.col,
++                  pre_stride);
++              cand_sad += mvsad_err_cost(x, &cand_full, &ref_mv_full, sadpb);
++
++              if (cand_sad < mvp_sad) {
++                mvp_full = cand_full;
++                cand_injected = 1;
++                HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->mv_cand_injected);
++              }
++            }
++
++            if (sb) {
++              const float mv_var = sb->mb_mv_var[idx16];
++              const int max_steps = (cpi->ss_cfg.total_steps > 0)
++                                        ? cpi->ss_cfg.total_steps
++                                        : MAX_MVSEARCH_STEPS;
++              const int tier1 =
++                  (diff_r <= 1 && diff_c <= 1 && mv_var <= 2.2f) ||
++                  (cand_injected && (double)cand_sad < (double)mvp_sad * 0.80 &&
++                   mv_var <= 1.5f);
++              const int tier2 =
++                  !tier1 &&
++                  ((diff_r <= 1 && diff_c <= 1 && mv_var <= 16.0f) ||
++                   (cand_injected &&
++                    (double)cand_sad < (double)mvp_sad * 0.88 &&
++                    mv_var <= 6.0f) ||
++                   (sb->radius_top1[role][idx16] <= 1 &&
++                    sb->radius_margin[role][idx16] >=
++                        cpi->hcdt_ctx->mv_radius_tau_hard &&
++                    ((diff_r <= 2 && diff_c <= 2) ||
++                     (cand_injected &&
++                      (double)cand_sad <= (double)mvp_sad * 0.95)) &&
++                    mv_var <= 36.0f));
++              if (tier1) {
++                step_param = VPXMIN(max_steps - 1,
++                                    VPXMAX(step_param + 5, max_steps - 2));
++                if (role == 0) hcdt_mv_high_conf = 1;
++                HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->mv_local_refined);
++              } else if (tier2) {
++                step_param = VPXMIN(max_steps - 1,
++                                    VPXMAX(step_param + 4, max_steps - 3));
++                if (role == 0 && mv_var <= 4.0f) hcdt_mv_high_conf = 1;
++                HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->mv_local_refined);
++              }
++            }
++          }
++        }
++      }
++    }
++  }
++#endif  // !CONFIG_NON_GREEDY_MV
++
+ #if CONFIG_NON_GREEDY_MV
+   bestsme = vp9_full_pixel_diamond_new(cpi, x, bsize, &mvp_full, step_param,
+                                        lambda, 1, nb_full_mvs, nb_full_mv_num,
+@@ -2675,7 +3191,7 @@ static void single_motion_search(VP9_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
+       cond_cost_list(cpi, cost_list), &ref_mv, &tmp_mv->as_mv, INT_MAX, 1);
+ #endif  // CONFIG_NON_GREEDY_MV
+ 
+-  if (cpi->sf.enhanced_full_pixel_motion_search) {
++  if (cpi->sf.enhanced_full_pixel_motion_search && !hcdt_mv_high_conf) {
+     int i;
+     for (i = 0; i < 3; ++i) {
+       int this_me;
+@@ -3018,6 +3534,84 @@ static int64_t handle_inter_mode(
+       int newbest;
+       int tmp_rate_sum = 0;
+       int64_t tmp_dist_sum = 0;
++      int hcdt_filter_mask = cpi->sf.adaptive_interp_filter_search
++                                 ? cpi->sf.interp_filter_search_mask
++                                 : 0;
++      int hcdt_filter_pruned = 0;
++      if (cpi->hcdt_ctx && cpi->hcdt_ctx->enable_filter &&
++          cm->interp_filter == SWITCHABLE && !intpel_mv) {
++        const int is_boosted = cpi->rc.is_src_frame_alt_ref ||
++                               cpi->refresh_alt_ref_frame ||
++                               cpi->refresh_golden_frame;
++        if (!is_boosted || cpi->hcdt_ctx->has_boosted_circuits) {
++          const int role =
++              (is_boosted && cpi->hcdt_ctx->has_boosted_circuits) ? 1 : 0;
++          const HcdtFrameGuidance *const hcdt_fg =
++              vp9_hcdt_get_frame_guidance(cpi->hcdt_ctx, cpi->hcdt_cur_src_idx);
++          int idx16 = 0;
++          const HcdtSbGuidance *const sb =
++              hcdt_lookup_sb_mb(hcdt_fg, mi_row, mi_col, bsize, &idx16);
++          if (sb) {
++            const int top1 = sb->filter_top1[role][idx16];
++            const int top2 = sb->filter_top2[role][idx16];
++            const float fm = sb->filter_margin[role][idx16];
++            const float mv_var = sb->mb_mv_var[idx16];
++            const float mv_mag = sb->mb_mv_mag[idx16];
++            const float w_res = sb->mb_wiener_res[idx16];
++            int luma_intpel = ((mi->mv[0].as_mv.row & 7) == 0) &&
++                              ((mi->mv[0].as_mv.col & 7) == 0);
++            int near_zero_cand_mv = (abs((int)mi->mv[0].as_mv.row) <= 1) &&
++                                    (abs((int)mi->mv[0].as_mv.col) <= 1);
++            int static_zero_mv_keep;
++            int hard_allowed;
++            if (is_comp_pred) {
++              luma_intpel &= ((mi->mv[1].as_mv.row & 7) == 0) &&
++                             ((mi->mv[1].as_mv.col & 7) == 0);
++              near_zero_cand_mv &= (abs((int)mi->mv[1].as_mv.row) <= 1) &&
++                                   (abs((int)mi->mv[1].as_mv.col) <= 1);
++            }
++            static_zero_mv_keep =
++                (role == 0 &&
++                 (luma_intpel ||
++                  (!is_comp_pred && near_zero_cand_mv && mv_mag <= 0.30f &&
++                   mv_var <= 0.05f && sb->mb_src_skip_cnt[idx16] >= 15 &&
++                   w_res <= 0.55f && top1 == EIGHTTAP)));
++            hard_allowed =
++                (role == 0 && fm >= cpi->hcdt_ctx->filter_tau_hard[role] &&
++                 top1 == EIGHTTAP && near_zero_cand_mv && mv_mag <= 0.30f &&
++                 mv_var <= 0.10f);
++            HCDT_ATOMIC_ADD64(&cpi->hcdt_ctx->total_filter_evals,
++                              SWITCHABLE_FILTERS);
++            if (static_zero_mv_keep || hard_allowed) {
++              hcdt_filter_mask |= (~(1 << EIGHTTAP)) & 0x7;
++              hcdt_filter_pruned = 1;
++              HCDT_ATOMIC_ADD64(&cpi->hcdt_ctx->filter_pruned_evals,
++                                SWITCHABLE_FILTERS - 1);
++            } else if (fm >= cpi->hcdt_ctx->filter_tau_soft_role[role] &&
++                       top1 >= 0 && top1 < SWITCHABLE_FILTERS && top2 >= 0 &&
++                       top2 < SWITCHABLE_FILTERS) {
++              int second = EIGHTTAP_SMOOTH;
++              const float sharp_vs_smooth =
++                  sb->interp_logits[role][idx16][EIGHTTAP_SHARP] -
++                  sb->interp_logits[role][idx16][EIGHTTAP_SMOOTH];
++              if (top1 == EIGHTTAP_SHARP ||
++                  (top1 == EIGHTTAP && top2 == EIGHTTAP_SHARP &&
++                   sharp_vs_smooth >= 0.55f && mv_mag <= 0.55f)) {
++                second = EIGHTTAP_SHARP;
++              }
++              {
++                const int keep_mask = (1 << EIGHTTAP) | (1 << second);
++                hcdt_filter_mask |= (~keep_mask) & 0x7;
++                hcdt_filter_pruned = 1;
++                if (second != EIGHTTAP) {
++                  HCDT_ATOMIC_ADD64(&cpi->hcdt_ctx->filter_pruned_evals,
++                                    SWITCHABLE_FILTERS - 2);
++                }
++              }
++            }
++          }
++        }
++      }
+ 
+       for (i = 0; i < SWITCHABLE_FILTERS; ++i) {
+         int j;
+@@ -3042,8 +3636,10 @@ static int64_t handle_inter_mode(
+         } else {
+           int rate_sum = 0;
+           int64_t dist_sum = 0;
+-          if (i > 0 && cpi->sf.adaptive_interp_filter_search &&
+-              (cpi->sf.interp_filter_search_mask & (1 << i))) {
++          if ((hcdt_filter_pruned && (hcdt_filter_mask & (1 << i))) ||
++              (i > 0 && cpi->sf.adaptive_interp_filter_search &&
++               (cpi->sf.interp_filter_search_mask & (1 << i)))) {
++            filter_cache[i] = INT64_MAX;
+             rate_sum = INT_MAX;
+             dist_sum = INT64_MAX;
+             continue;
+@@ -3117,6 +3713,7 @@ static int64_t handle_inter_mode(
+   end_timing(cpi, interp_filter_time);
+ #endif
+   // Set the appropriate filter
++  if (best_filter == SWITCHABLE) best_filter = EIGHTTAP;
+   mi->interp_filter =
+       cm->interp_filter != SWITCHABLE ? cm->interp_filter : best_filter;
+   rs = cm->interp_filter == SWITCHABLE ? vp9_get_switchable_rate(cpi, xd) : 0;
+@@ -3647,7 +4244,16 @@ void vp9_rd_pick_inter_mode_sb(VP9_COMP *cpi, TileDataEnc *tile_data,
+ 
+   memcpy(mode_map, tile_mode_map, sizeof(mode_map));
+ 
+-  for (midx = 0; midx < MAX_MODES; ++midx) {
++  {
++    const HcdtFrameGuidance *const hcdt_fg =
++        (cpi->hcdt_ctx && (cpi->hcdt_ctx->enable_intra || cpi->hcdt_ctx->enable_skip))
++            ? vp9_hcdt_get_frame_guidance(cpi->hcdt_ctx, cpi->hcdt_cur_src_idx)
++            : NULL;
++    int hcdt_idx16 = 0;
++    const HcdtSbGuidance *const hcdt_sb =
++        hcdt_lookup_sb_mb(hcdt_fg, mi_row, mi_col, bsize, &hcdt_idx16);
++
++    for (midx = 0; midx < MAX_MODES; ++midx) {
+     int mode_index = mode_map[midx];
+     int mode_excluded = 0;
+     int64_t this_rd = INT64_MAX;
+@@ -3803,6 +4409,22 @@ void vp9_rd_pick_inter_mode_sb(VP9_COMP *cpi, TileDataEnc *tile_data,
+         if (mode_search_skip_flags & FLAG_SKIP_INTRA_DIRMISMATCH) {
+           if (conditional_skipintra(this_mode, best_intra_mode)) continue;
+         }
++        if (cpi->hcdt_ctx && cpi->hcdt_ctx->enable_intra && hcdt_sb) {
++          HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->total_intra_evals);
++          if (hcdt_sb->mb_intra_cnt[hcdt_idx16] >= 8) {
++            if (!(hcdt_sb->mb_intra_mode_mask[hcdt_idx16] & (1u << this_mode))) {
++              HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->intra_pruned_evals);
++              continue;
++            }
++          } else if (hcdt_sb->mb_intra_cnt[hcdt_idx16] == 0 &&
++                     best_mode_index >= 0 &&
++                     best_mbmode.ref_frame[0] > INTRA_FRAME &&
++                     (best_mode_skippable || best_skip2 ||
++                      hcdt_sb->mb_wiener_res[hcdt_idx16] <= 0.75f)) {
++            HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->intra_pruned_evals);
++            continue;
++          }
++        }
+       }
+     } else {
+       const MV_REFERENCE_FRAME ref_frames[2] = { ref_frame, second_ref_frame };
+@@ -4030,6 +4652,23 @@ void vp9_rd_pick_inter_mode_sb(VP9_COMP *cpi, TileDataEnc *tile_data,
+             early_term = 1;
+           }
+         }
++        if (!early_term && cpi->hcdt_ctx && cpi->hcdt_ctx->enable_skip &&
++            hcdt_fg && ref_frame > INTRA_FRAME) {
++          int qstep = xd->plane[0].dequant[1];
++#if CONFIG_VP9_HIGHBITDEPTH
++          if (xd->cur_buf->flags & YV12_FLAG_HIGHBITDEPTH) {
++            qstep >>= (xd->bd - 8);
++          }
++#endif  // CONFIG_VP9_HIGHBITDEPTH
++          HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->total_skip_checks);
++          if ((skippable || this_skip2) &&
++              hcdt_region_all_src_zero(hcdt_fg, mi_row, mi_col, bsize,
++                                       (int)xd->plane[0].dequant[1]) &&
++              distortion2 * 2 < (int64_t)qstep * qstep) {
++            early_term = 1;
++            HCDT_ATOMIC_INC64(&cpi->hcdt_ctx->skip_early_exits);
++          }
++        }
+       }
+     }
+ 
+@@ -4086,6 +4725,7 @@ void vp9_rd_pick_inter_mode_sb(VP9_COMP *cpi, TileDataEnc *tile_data,
+     if (early_term) break;
+ 
+     if (x->skip && !comp_pred) break;
++    }
+   }
+ 
+   // The inter modes' rate costs are not calculated precisely in some cases.
+diff --git a/vp9/vp9_cx_iface.c b/vp9/vp9_cx_iface.c
+index 8413df8..6d04f16 100644
+--- a/vp9/vp9_cx_iface.c
++++ b/vp9/vp9_cx_iface.c
+@@ -2197,6 +2197,15 @@ static vpx_codec_err_t ctrl_set_quantizer_one_pass(vpx_codec_alg_priv_t *ctx,
+   return res;
+ }
+ 
++static vpx_codec_err_t ctrl_set_hcdt_context(vpx_codec_alg_priv_t *ctx,
++                                             va_list args) {
++  VP9_COMP *const cpi = ctx->cpi;
++  void *ptr = va_arg(args, void *);
++  if (cpi == NULL) return VPX_CODEC_INVALID_PARAM;
++  cpi->hcdt_ctx = (HcdtGuidanceContext *)ptr;
++  return VPX_CODEC_OK;
++}
++
+ static vpx_codec_ctrl_fn_map_t encoder_ctrl_maps[] = {
+   { VP8_COPY_REFERENCE, ctrl_copy_reference },
+ 
+@@ -2254,6 +2263,7 @@ static vpx_codec_ctrl_fn_map_t encoder_ctrl_maps[] = {
+   { VP9E_SET_RTC_EXTERNAL_RATECTRL, ctrl_set_rtc_external_ratectrl },
+   { VP9E_SET_EXTERNAL_RATE_CONTROL, ctrl_set_external_rate_control },
+   { VP9E_SET_QUANTIZER_ONE_PASS, ctrl_set_quantizer_one_pass },
++  { VP9E_SET_HCDT_CONTEXT, ctrl_set_hcdt_context },
+ 
+   // Getters
+   { VP8E_GET_LAST_QUANTIZER, ctrl_get_quantizer },
+diff --git a/vpx/vp8cx.h b/vpx/vp8cx.h
+index d04095b..a1ecc09 100644
+--- a/vpx/vp8cx.h
++++ b/vpx/vp8cx.h
+@@ -786,6 +786,12 @@ enum vp8e_enc_control_id {
+    * Supported in codecs: VP9
+    */
+   VP9E_SET_VALIDATE_HBD_INPUT,
++
++  /*!\brief Codec control function to attach an HCDT runtime guidance context.
++   *
++   * Supported in codecs: VP9
++   */
++  VP9E_SET_HCDT_CONTEXT,
+ };
+ 
+ /*!\brief vpx 1-D scaling mode
+@@ -1119,6 +1125,8 @@ VPX_CTRL_USE_TYPE(VP9E_SET_KEY_FRAME_FILTERING, int)
+ #define VPX_CTRL_VP9E_SET_KEY_FRAME_FILTERING
+ VPX_CTRL_USE_TYPE(VP9E_SET_VALIDATE_HBD_INPUT, int)
+ #define VPX_CTRL_VP9E_SET_VALIDATE_HBD_INPUT
++VPX_CTRL_USE_TYPE(VP9E_SET_HCDT_CONTEXT, void *)
++#define VPX_CTRL_VP9E_SET_HCDT_CONTEXT
+ 
+ /*!\endcond */
+ /*! @} - end defgroup vp8_encoder */
